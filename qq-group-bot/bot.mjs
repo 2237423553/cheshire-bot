@@ -6,7 +6,8 @@
 //  所以被 @ 时若本条没有媒体，就回溯群历史，把最近的媒体一并喂给模型。
 // ═══════════════════════════════════════════════════════════
 import { readFile } from 'node:fs/promises';
-import { readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { SnowLumaHttpClient, SnowLumaWebSocketClient, text } from '@snowluma/sdk';
@@ -166,6 +167,22 @@ function guessMime(name, fallback) {
 }
 
 /**
+ * 本机发出图片的 md5 台账（11-26 实锤驱动）：NTQQ image 段的 file 字段 =
+ * 图片内容的 md5 十六进制（三张生成图逐一比对全中），而 get_msg 的 url 是瞬态的——
+ * 引用刚发 1 分钟的图也可能拿不到 url，重拉几把都没用；老图缓存清了 get_image 也救不了。
+ * 但生成的图全在 generated/ 落盘（saveGeneratedImage）——md5 记磁盘路径，引用时
+ * 直接本地回读，零下载、跨重启有效。
+ */
+const SENT_IMAGE_PATHS = new Map();   // md5hex(小写) -> 绝对路径
+const SENT_IMAGE_PATHS_CAP = 200;
+function registerSentImagePath(md5hex, filePath) {
+  SENT_IMAGE_PATHS.set(String(md5hex).toLowerCase(), filePath);
+  while (SENT_IMAGE_PATHS.size > SENT_IMAGE_PATHS_CAP) {
+    SENT_IMAGE_PATHS.delete(SENT_IMAGE_PATHS.keys().next().value);   // 淘汰最早记录
+  }
+}
+
+/**
  * OneBot 媒体段：
  *   image  -> data.url (下载地址) / data.image
  *   record -> data.file (文件名.amr) / data.url (下载地址，无扩展名!)
@@ -202,6 +219,16 @@ async function toDataUrl(seg, fallbackMime) {
     // 换不到按原路读文件，报错仍走下面统一人话出口。
     let src2 = src;
     if (!/^https?:\/\//i.test(src) && !/[\\/]/.test(src)) {
+      // 裸名 = md5 hex——先查本机发送台账（generated/ 落盘档案），命中本地回读
+      const md5m = /^([0-9a-f]{32})(?:\.\w{2,5})?$/i.exec(src);
+      const ledgerPath = md5m ? SENT_IMAGE_PATHS.get(md5m[1].toLowerCase()) : null;
+      if (ledgerPath) {
+        try {
+          const buf = await readFile(ledgerPath);
+          console.log('[bot] 媒体命中本机发送台账（md5），本地回读原图');
+          return { dataUrl: `data:${mime};base64,${buf.toString('base64')}`, reason: '' };
+        } catch { /* 台账文件没了，继续走 get_image */ }
+      }
       try {
         const action = seg.type === 'record' ? 'get_record' : seg.type === 'video' ? 'get_video' : 'get_image';
         const got = await http.raw(action, { file: src });
@@ -211,6 +238,7 @@ async function toDataUrl(seg, fallbackMime) {
       if (!/^https?:\/\//i.test(src2) && !/[\\/]/.test(src2)) {
         // get_image 也换不来（缓存里没有）——裸名 readFile 必 ENOENT，直接报人话。
         // url 是瞬态缺失，外层 getMsgResolvingUrls 的重试通常已经救过一回了。
+        console.warn(`[bot] 媒体加载失败：裸文件名且台账/缓存都没有（${String(src).slice(0, 40)}）`);
         return { dataUrl: null, reason: '图片链接暂时拿不到（QQ 这边瞬态抽风），等几秒再引用一次' };
       }
     }
@@ -613,12 +641,25 @@ function saveGeneratedImage(buf, tag) {
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
     const name = `${tag}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.png`;
-    writeFileSync(path.join(GEN_DIR, name), buf);
+    const fp = path.join(GEN_DIR, name);
+    writeFileSync(fp, buf);
+    registerSentImagePath(createHash('md5').update(buf).digest('hex'), fp);
     console.log(`[bot] 💾 生成图已存 generated/${name}（${Math.round(buf.length / 1024)}KB）`);
   } catch (e) {
     console.warn('[bot] 生成图落盘失败（不影响发群）:', e.message);
   }
 }
+// 启动播种：把 generated/ 现存图全部入账（重启后引用旧图照样救得回来）
+try {
+  for (const f of readdirSync(GEN_DIR)) {
+    try {
+      const fp = path.join(GEN_DIR, f);
+      if (!statSync(fp).isFile() || !/\.(png|jpe?g|gif|webp)$/i.test(f)) continue;
+      registerSentImagePath(createHash('md5').update(readFileSync(fp)).digest('hex'), fp);
+    } catch { /* 单张坏了不挡其余 */ }
+  }
+  console.log(`[bot] 发送图台账已播种：${SENT_IMAGE_PATHS.size} 张（generated/）`);
+} catch { /* 目录不存在就先空着，运行时 saveGeneratedImage 会边发边记 */ }
 
 /** 发单段媒体（image/video/record/text）——群里和私聊发媒体的**唯一出口**（10-30 评审：
  *  旧版 6 处复制粘贴，超时参数/贴纸时机散落，改一处漏五处；2026-11-03 私聊支持：
