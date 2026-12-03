@@ -87,7 +87,25 @@ await editImage(text, [image, image], {
   },
 });
 assert.equal(tries, 2);
-// ── 判官路径（2026-11-23 指挥官拍板：模型判意优先，正则退居回退）──
+// 网络抖动重试回归（2026-12-03 实锤：2.1MB 大图上传中「socket connection was
+// closed unexpectedly」一击即溃）——第一把 fetch 抛网络错、第二把成功；重试那把
+// 参考图也必须全在（11-25 重试变量名手滑教训）。
+let netTries = 0;
+await editImage(text, [image, image], {
+  config,
+  fetchImpl: async (url, init) => {
+    netTries++;
+    if (netTries === 1) throw Object.assign(new Error('The socket connection was closed unexpectedly.'), { name: 'ConnectionClosed' });
+    assert.equal(init.body.getAll('image[]').length, 2);   // 重试那把两张图也必须全在
+    return { ok: true, json: async () => ({ data: [{ b64_json: image.toString('base64') }] }) };
+  },
+});
+assert.equal(netTries, 2);
+// 三把全掐 → 认命但报人话，不漏 Bun 英文底层报错
+await assert.rejects(editImage(text, image, {
+  config,
+  fetchImpl: async () => { throw new Error('The socket connection was closed unexpectedly.'); },
+}), /网络抖动.*过几分钟/);
 const judgeCalls = [];
 const judgeRun = (e, verdict) => router.run({
   event: e, scope: e.group_id ?? `pv${e.user_id}`, enabled: true,

@@ -29,7 +29,7 @@ export async function editImage(prompt, image, { config = cfg, fetchImpl = fetch
   return editImageInner(prompt, images, 0, { config, fetchImpl });
 }
 
-async function editImageInner(prompt, images, attempt, { config, fetchImpl }) {
+async function editImageInner(prompt, images, attempt, { config, fetchImpl }, netAttempt = 0) {
   const form = new FormData();
   form.set('model', config.imggenModel);
   form.set('prompt', prompt);
@@ -49,10 +49,24 @@ async function editImageInner(prompt, images, attempt, { config, fetchImpl }) {
   form.set('n', '1');
   if (config.imggenQuality) form.set('quality', config.imggenQuality);
   if (config.imggenSize) form.set('size', config.imggenSize);
-  const r = await fetchImpl(config.imggenEditUrl, {
-    method: 'POST', headers: { Authorization: `Bearer ${config.imggenKey}` },
-    body: form, signal: AbortSignal.timeout(TIMEOUT),
-  });
+  let r;
+  try {
+    r = await fetchImpl(config.imggenEditUrl, {
+      method: 'POST', headers: { Authorization: `Bearer ${config.imggenKey}` },
+      body: form, signal: AbortSignal.timeout(TIMEOUT),
+    });
+  } catch (e) {
+    // TimeoutError/AbortError 异名同源（不同运行时叫法不同），都按超时翻成人话
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('图生图编辑超时（超过 3 分钟），中转太慢——过几分钟再试一次喵');
+    // 瞬时网络抖动（2026-12-03 群内实锤：2.1MB 大图 multipart 上传中「socket
+    // connection was closed unexpectedly」一击即溃，且文生图侧 11-06 同款
+    // 实锤复测全通=掐线瞬时）——补上文生图同款教义：缓 3s 重试一把再认命，
+    // 绝不把 Bun 英文底层报错原样漏进群。独立 3 把预算，不与 429 混用。
+    if (netAttempt >= 2) throw new Error('图生图编辑接口连不上（网络抖动，重试 3 次都不行）——过几分钟再试一次喵');
+    console.warn(`[bot] 图生图编辑接口网络抖动（${e.message}），3s 后重试（第 ${netAttempt + 1}/3 次）`);
+    await new Promise((res) => setTimeout(res, 3000));
+    return editImageInner(prompt, images, attempt, { config, fetchImpl }, netAttempt + 1);
+  }
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error || j.code) {
     const kind = classifyUpstreamError(r.status, j.error ?? j);
@@ -65,7 +79,7 @@ async function editImageInner(prompt, images, attempt, { config, fetchImpl }) {
       const wait = Math.min(Number(r.headers.get('retry-after')) || 30, 90);
       console.warn(`[bot] 图生图限流（429），等 ${wait}s 重试（第 ${attempt + 1}/2 次）`);
       await new Promise((res) => setTimeout(res, wait * 1000));
-      return editImageInner(prompt, image, attempt + 1, { config, fetchImpl });
+      return editImageInner(prompt, images, attempt + 1, { config, fetchImpl });
     }
     throw new Error(`图生图编辑接口失败（HTTP ${r.status}），请检查编辑协议/权限/额度；未转文生图`);
   }
