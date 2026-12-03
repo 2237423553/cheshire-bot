@@ -246,17 +246,37 @@ async function toDataUrl(seg, fallbackMime) {
       // SSRF 闸（10-24 评审）：URL 是群友塞进来的，不许指向内网/本地面板；
       // 顺手补超时——这里原先也没有，和 exa.rpc 是同一类「挂起静默卡死」隐患
       await assertSafeUrl(src2);
-      const r = await fetch(src2, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(60 * 1000),
-      });
-      if (!r.ok) {
-        console.warn(`[bot] 媒体下载失败 HTTP ${r.status}: ${String(src2).slice(0, 60)}`);
-        return { dataUrl: null, reason: `下载失败 HTTP ${r.status}` };
+      // 网络抖动重试（12-03 群内实锤：DNS/连接瞬断让 Bun fetch 抛「Unable to
+      // connect」一击即溃，英文原文还直接漏进群）——3 把预算缓 2s/4s，只磨
+      // 网络级错误；超时（60s/把）不磨，HTTP 状态码错也不磨。
+      let netErr = '';
+      for (let attempt = 1; attempt <= 3 && !buf; attempt++) {
+        if (attempt > 1) {
+          console.warn(`[bot] 媒体下载网络抖动（${netErr}），缓 ${attempt === 2 ? 2 : 4}s 重试（第 ${attempt}/3 把）`);
+          await new Promise((r) => setTimeout(r, attempt === 2 ? 2000 : 4000));
+        }
+        try {
+          const r = await fetch(src2, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(60 * 1000),
+          });
+          if (!r.ok) {
+            console.warn(`[bot] 媒体下载失败 HTTP ${r.status}: ${String(src2).slice(0, 60)}`);
+            return { dataUrl: null, reason: `下载失败 HTTP ${r.status}` };
+          }
+          const ct = (r.headers.get('content-type') || '').split(';')[0];
+          if (ct && ct !== 'application/octet-stream') mime = ct;
+          buf = Buffer.from(await r.arrayBuffer());
+        } catch (e) {
+          netErr = e.message;
+          // 超时不磨：60s/把 ×3 太久，群里的人等不起
+          if (e.name === 'TimeoutError' || e.name === 'AbortError') break;
+        }
       }
-      const ct = (r.headers.get('content-type') || '').split(';')[0];
-      if (ct && ct !== 'application/octet-stream') mime = ct;
-      buf = Buffer.from(await r.arrayBuffer());
+      if (!buf) {
+        console.warn(`[bot] 媒体下载连不上（重试 3 把都不行）: ${String(src2).slice(0, 60)} ${netErr}`);
+        return { dataUrl: null, reason: '图片服务器暂时连不上（网络抖动，重试 3 次都没救回来），等几秒再引用一次' };
+      }
     } else {
       buf = await readFile(src2.replace(/^file:\/\//i, ''));
     }
@@ -274,7 +294,8 @@ async function toDataUrl(seg, fallbackMime) {
     // ⚠️ 这里只能用 src——src2 是 try 块内的 let，catch 里看不见（11-25 实锤：
     // 一引用就 ReferenceError，把真正的报错原因顶掉成「src2 is not defined」）
     console.warn('[bot] 媒体读取失败:', String(src).slice(0, 60), e.message);
-    return { dataUrl: null, reason: `读取出错：${e.message}` };
+    // reason 进群（⚠️ [媒体] 前缀那把）——必须人话，英文原文漏群是 12-03 实锤事故
+    return { dataUrl: null, reason: `读取出错：${humanizeError(e)}` };
   }
 }
 
@@ -734,23 +755,36 @@ async function callLLM(sessionId, messages, useTools, opts = {}) {
   let lastBad = '';
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) await new Promise((res) => setTimeout(res, 3000));   // 网关缓一缓
-    const r = await fetch(cfg.llmUrl, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${cfg.llmKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': 'qq-group-bot/1.0',
-        // OpenCode Go 要求每个会话带稳定的会话 ID（路由 + 提示词缓存）；
-        // 其他服务商不理会这个头，实测（10-30 Token Plan）带上也无碍
-        'x-opencode-session': sessionId,
-        // 自定义头放最后 —— 允许覆盖上面任何一条（有些中转商要自己的鉴权头）
-        ...(cfg.llmHeaders ?? {}),
-      },
-      body: JSON.stringify(body),
-      // ⚠️ 必须带超时（2026-10-29 实锤：这里是主线唯一的无闸 fetch——对端挂起会让
-      // 这条 @ 永远悬着）。5 分钟是思考模型+长上下文的安全上限，正常回复 5~60s 内回。
-      signal: AbortSignal.timeout(5 * 60 * 1000),
-    });
+    let r;
+    try {
+      r = await fetch(cfg.llmUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${cfg.llmKey}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'qq-group-bot/1.0',
+          // OpenCode Go 要求每个会话带稳定的会话 ID（路由 + 提示词缓存）；
+          // 其他服务商不理会这个头，实测（10-30 Token Plan）带上也无碍
+          'x-opencode-session': sessionId,
+          // 自定义头放最后 —— 允许覆盖上面任何一条（有些中转商要自己的鉴权头）
+          ...(cfg.llmHeaders ?? {}),
+        },
+        body: JSON.stringify(body),
+        // ⚠️ 必须带超时（2026-10-29 实锤：这里是主线唯一的无闸 fetch——对端挂起会让
+        // 这条 @ 永远悬着）。5 分钟是思考模型+长上下文的安全上限，正常回复 5~60s 内回。
+        signal: AbortSignal.timeout(5 * 60 * 1000),
+      });
+    } catch (e) {
+      // 网络级抖动也进重试（12-03 群内实锤：DNS/连接瞬断让 Bun fetch 抛
+      // 「Unable to connect」，一击即溃直接漏英文进群——此前只有「200 空包」才重试）。
+      // 超时不磨：5 分钟一把，磨不起。
+      if (e.name === 'TimeoutError' || e.name === 'AbortError') {
+        throw new Error('LLM 接口半天没回话（这次请求超时了），缓一缓再试喵');
+      }
+      lastBad = e.message;
+      console.warn(`[bot] LLM 接口网络抖动（${e.message}），3s 后重试一把`);
+      continue;
+    }
     // 先查 r.ok 再解析（10-30 评审）：网关 502 返 HTML 时裸 r.json() 会抛
     // 「Unexpected token」乱码出群；非 200 且无 error 字段则静默空回复
     const j = await r.json().catch(() => null);
@@ -769,7 +803,7 @@ async function callLLM(sessionId, messages, useTools, opts = {}) {
     lastBad = `${JSON.stringify(j ?? {}).slice(0, 80)}`;
     console.warn(`[bot] LLM 返了 HTTP ${r.status} 没带 choices（${lastBad}），3s 后重试一把`);
   }
-  throw new Error(`LLM 网关连着两把都回空包（少见，像是抖动）：${lastBad} —— 过一会儿再试喵`);
+  throw new Error(`LLM 网关连着两把都没回话（少见，像是抖动）：${String(lastBad).slice(0, 80)} —— 过一会儿再试喵`);
 }
 
 // ── 内部块泄漏抢救（10-31 群内实锤）──
@@ -892,6 +926,11 @@ function humanizeError(e) {
   if (e?.name === 'TimeoutError' || e?.name === 'AbortError'
     || e?.kind === 'timeout' || /The operation (?:timed out|was aborted)/i.test(raw)) {
     return '对端半天没回话（这次请求超时了），缓一缓再试喵';
+  }
+  // 连接级抖动家族（12-03 群内实锤：Bun fetch 抛「Unable to connect. Is the
+  // computer able to access the url?」直接漏群）——人话化，不漏底层英文
+  if (/unable to connect|connection (?:refused|reset)|econn(?:refused|reset|aborted)|enetunreach|fetch failed/i.test(raw)) {
+    return '连不上对方服务器（网络抖动），缓一缓再试喵';
   }
   return raw.slice(0, 100);
 }
@@ -2420,11 +2459,10 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     // compressHistory 的 history.set 整表替换有踩散并发条目的已知风险，踩到再补闸
     await maybeCompress(gid);
   } catch (e) {
-    // 超时类错误先翻译成人话（2026-10-29：裸英文「The operation timed out.」曾直接漏到群里）
-    const msg = e.name === 'TimeoutError' || e.message === 'The operation timed out.'
-      ? '对端半天没回话，这次请求超时了（服务缓一缓再试）'
-      : e.message;
-    console.error(`[bot] 群 ${gid} 出错：`, msg);
+    // 出错一律过人话滤镜再回群（2026-10-29：裸英文「The operation timed out.」曾直接
+    // 漏群；12-03 又漏了 Bun fetch 的「Unable to connect」——统一走 humanizeError）
+    const msg = humanizeError(e);
+    console.error(`[bot] 群 ${gid} 出错：`, e?.message ?? e);
     // 出错也要回一句，别让群里静悄悄（媒体过大、接口拒收时尤其需要）
     try {
       await ctx.reply(text(`柴郡这边卡住了一下喵：${String(msg).slice(0, 80)}`));
