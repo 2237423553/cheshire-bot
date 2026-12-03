@@ -6,7 +6,8 @@
 //  所以被 @ 时若本条没有媒体，就回溯群历史，把最近的媒体一并喂给模型。
 // ═══════════════════════════════════════════════════════════
 import { readFile } from 'node:fs/promises';
-import { readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { SnowLumaHttpClient, SnowLumaWebSocketClient, text } from '@snowluma/sdk';
@@ -166,6 +167,22 @@ function guessMime(name, fallback) {
 }
 
 /**
+ * 本机发出图片的 md5 台账（11-26 实锤驱动）：NTQQ image 段的 file 字段 =
+ * 图片内容的 md5 十六进制（三张生成图逐一比对全中），而 get_msg 的 url 是瞬态的——
+ * 引用刚发 1 分钟的图也可能拿不到 url，重拉几把都没用；老图缓存清了 get_image 也救不了。
+ * 但生成的图全在 generated/ 落盘（saveGeneratedImage）——md5 记磁盘路径，引用时
+ * 直接本地回读，零下载、跨重启有效。
+ */
+const SENT_IMAGE_PATHS = new Map();   // md5hex(小写) -> 绝对路径
+const SENT_IMAGE_PATHS_CAP = 200;
+function registerSentImagePath(md5hex, filePath) {
+  SENT_IMAGE_PATHS.set(String(md5hex).toLowerCase(), filePath);
+  while (SENT_IMAGE_PATHS.size > SENT_IMAGE_PATHS_CAP) {
+    SENT_IMAGE_PATHS.delete(SENT_IMAGE_PATHS.keys().next().value);   // 淘汰最早记录
+  }
+}
+
+/**
  * OneBot 媒体段：
  *   image  -> data.url (下载地址) / data.image
  *   record -> data.file (文件名.amr) / data.url (下载地址，无扩展名!)
@@ -197,26 +214,54 @@ async function toDataUrl(seg, fallbackMime) {
   try {
     let buf;
     let mime = guessMime(name, fallbackMime);
-    if (/^https?:\/\//i.test(src)) {
+    // NTQQ 的段偶发只给 file=裸文件名不给 url（rkey 刷新瞬间，11-25 实锤：引用图
+    // 加载报 ENOENT open '289d….png'）——裸名先找 OneBot get_image 换新鲜链接，
+    // 换不到按原路读文件，报错仍走下面统一人话出口。
+    let src2 = src;
+    if (!/^https?:\/\//i.test(src) && !/[\\/]/.test(src)) {
+      // 裸名 = md5 hex——先查本机发送台账（generated/ 落盘档案），命中本地回读
+      const md5m = /^([0-9a-f]{32})(?:\.\w{2,5})?$/i.exec(src);
+      const ledgerPath = md5m ? SENT_IMAGE_PATHS.get(md5m[1].toLowerCase()) : null;
+      if (ledgerPath) {
+        try {
+          const buf = await readFile(ledgerPath);
+          console.log('[bot] 媒体命中本机发送台账（md5），本地回读原图');
+          return { dataUrl: `data:${mime};base64,${buf.toString('base64')}`, reason: '' };
+        } catch { /* 台账文件没了，继续走 get_image */ }
+      }
+      try {
+        const action = seg.type === 'record' ? 'get_record' : seg.type === 'video' ? 'get_video' : 'get_image';
+        const got = await http.raw(action, { file: src });
+        const better = got?.url || got?.file || '';
+        if (better) src2 = better;
+      } catch { /* 换不到按原路走 */ }
+      if (!/^https?:\/\//i.test(src2) && !/[\\/]/.test(src2)) {
+        // get_image 也换不来（缓存里没有）——裸名 readFile 必 ENOENT，直接报人话。
+        // url 是瞬态缺失，外层 getMsgResolvingUrls 的重试通常已经救过一回了。
+        console.warn(`[bot] 媒体加载失败：裸文件名且台账/缓存都没有（${String(src).slice(0, 40)}）`);
+        return { dataUrl: null, reason: '图片链接暂时拿不到（QQ 这边瞬态抽风），等几秒再引用一次' };
+      }
+    }
+    if (/^https?:\/\//i.test(src2)) {
       // SSRF 闸（10-24 评审）：URL 是群友塞进来的，不许指向内网/本地面板；
       // 顺手补超时——这里原先也没有，和 exa.rpc 是同一类「挂起静默卡死」隐患
-      await assertSafeUrl(src);
-      const r = await fetch(src, {
+      await assertSafeUrl(src2);
+      const r = await fetch(src2, {
         headers: { 'User-Agent': 'Mozilla/5.0' },
         signal: AbortSignal.timeout(60 * 1000),
       });
       if (!r.ok) {
-        console.warn(`[bot] 媒体下载失败 HTTP ${r.status}: ${String(src).slice(0, 60)}`);
+        console.warn(`[bot] 媒体下载失败 HTTP ${r.status}: ${String(src2).slice(0, 60)}`);
         return { dataUrl: null, reason: `下载失败 HTTP ${r.status}` };
       }
       const ct = (r.headers.get('content-type') || '').split(';')[0];
       if (ct && ct !== 'application/octet-stream') mime = ct;
       buf = Buffer.from(await r.arrayBuffer());
     } else {
-      buf = await readFile(src.replace(/^file:\/\//i, ''));
+      buf = await readFile(src2.replace(/^file:\/\//i, ''));
     }
     if (!buf?.length) {
-      console.warn(`[bot] 媒体加载失败：下载到 0 字节，src=${String(src).slice(0, 60)}`);
+      console.warn(`[bot] 媒体加载失败：下载到 0 字节，src=${String(src2).slice(0, 60)}`);
       return { dataUrl: null, reason: '下载到 0 字节（地址可能已过期）' };
     }
     if (buf.length > MAX_MEDIA_BYTES) {
@@ -226,6 +271,8 @@ async function toDataUrl(seg, fallbackMime) {
     console.log(`[bot] 媒体加载成功：${mb(buf.length)} mime=${mime}`);
     return { dataUrl: `data:${mime};base64,${buf.toString('base64')}`, reason: '' };
   } catch (e) {
+    // ⚠️ 这里只能用 src——src2 是 try 块内的 let，catch 里看不见（11-25 实锤：
+    // 一引用就 ReferenceError，把真正的报错原因顶掉成「src2 is not defined」）
     console.warn('[bot] 媒体读取失败:', String(src).slice(0, 60), e.message);
     return { dataUrl: null, reason: `读取出错：${e.message}` };
   }
@@ -344,12 +391,31 @@ async function fetchRecentMedia(gid, senderId) {
  * 引用里如果是合并转发（forward），再拉 get_forward_msg 取各节点内容。
  * 只展开一层不套娃；拉不到就当没有，不影响主流程。
  */
+/**
+ * get_msg 拉引用消息，但带上「图段 url 瞬态缺失」重试——NTQQ 偶发（rkey 刷新瞬间/
+ * 老消息）返回的 image 段没有 url 只剩 file=裸文件名，本地缓存也没有时无路可走
+ * （11-25 两次实锤）。同一 message_id 过几秒重拉往往 url 就回来了——实测验证。
+ * 最多等 3 把 × 1.5s；只把「url 补齐了」的结果采纳，其余字段一律以第一把为准。
+ */
+async function getMsgResolvingUrls(messageId, tries = 3) {
+  const msg = await http.raw('get_msg', { message_id: messageId });
+  const imgsOf = (m) => (Array.isArray(m?.message) ? m.message : []).filter((s) => s.type === 'image');
+  for (let i = 1; i < tries && imgsOf(msg).length > 0 && !imgsOf(msg).every((s) => s.data?.url); i++) {
+    await new Promise((res) => setTimeout(res, 1500));
+    try {
+      const again = await http.raw('get_msg', { message_id: messageId });
+      if (imgsOf(again).every((s) => s.data?.url)) return { ...msg, message: again.message };
+    } catch { /* 重拉失败再等等 */ }
+  }
+  return msg;
+}
+
 async function expandReplySegs(segs) {
   const replies = segs.filter((s) => s.type === 'reply' && s.data?.id);
   // 10-30 评审：每条引用拉一次消息是独立网络请求，并行拿 + 保序合并
   const loaded = await Promise.all(replies.map(async (s) => {
     try {
-      const msg = await http.raw('get_msg', { message_id: s.data.id });
+      const msg = await getMsgResolvingUrls(s.data.id);
       let inner = Array.isArray(msg?.message) ? msg.message : [];
 
       // 合并转发：取最后 3 个节点的内容（最新的在后面）
@@ -575,12 +641,25 @@ function saveGeneratedImage(buf, tag) {
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
     const name = `${tag}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.png`;
-    writeFileSync(path.join(GEN_DIR, name), buf);
+    const fp = path.join(GEN_DIR, name);
+    writeFileSync(fp, buf);
+    registerSentImagePath(createHash('md5').update(buf).digest('hex'), fp);
     console.log(`[bot] 💾 生成图已存 generated/${name}（${Math.round(buf.length / 1024)}KB）`);
   } catch (e) {
     console.warn('[bot] 生成图落盘失败（不影响发群）:', e.message);
   }
 }
+// 启动播种：把 generated/ 现存图全部入账（重启后引用旧图照样救得回来）
+try {
+  for (const f of readdirSync(GEN_DIR)) {
+    try {
+      const fp = path.join(GEN_DIR, f);
+      if (!statSync(fp).isFile() || !/\.(png|jpe?g|gif|webp)$/i.test(f)) continue;
+      registerSentImagePath(createHash('md5').update(readFileSync(fp)).digest('hex'), fp);
+    } catch { /* 单张坏了不挡其余 */ }
+  }
+  console.log(`[bot] 发送图台账已播种：${SENT_IMAGE_PATHS.size} 张（generated/）`);
+} catch { /* 目录不存在就先空着，运行时 saveGeneratedImage 会边发边记 */ }
 
 /** 发单段媒体（image/video/record/text）——群里和私聊发媒体的**唯一出口**（10-30 评审：
  *  旧版 6 处复制粘贴，超时参数/贴纸时机散落，改一处漏五处；2026-11-03 私聊支持：
@@ -1804,7 +1883,13 @@ bot.onGroupMessage(async (event, ctx) => {
   if (beacon && featureOn('beacon', true)) {
     try {
       await ctx.reply(text(cfg.beaconReply));
-      console.log(`[bot] 寻呼信标触发 群 ${gid} <- ${userText.slice(0, 18)}  ->  ${cfg.beaconReply}`);
+      // 指挥官 2026-12-03 指示：信标应答同时发常驻贴图（assets/beacon-sticker.jpg，
+      // 柴郡脸懒猫表情包）。贴图读不到/发不出去都只降级回纯文字，绝不挡信标正事。
+      try {
+        const sticker = readFileSync(fileURLToPath(new URL('./assets/beacon-sticker.jpg', import.meta.url)));
+        await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + sticker.toString('base64') } }, 60 * 1000);
+      } catch (e) { console.warn(`[bot] 信标贴图没发出去（不碍事）：${e.message}`); }
+      console.log(`[bot] 寻呼信标触发 群 ${gid} <- ${userText.slice(0, 18)}  ->  ${cfg.beaconReply}+贴图`);
     } catch { /* 发不出去就算了 */ }
     if (!atMe) return;   // 只是喊一嗓子的话，到此为止，别再走 LLM
   }
@@ -1913,7 +1998,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     try {
       if (await imageEdits.run({
         event, scope: gid, enabled: featureOn('imggen', true),
-        loadReply: id => http.raw('get_msg', { message_id: id }),
+        loadReply: id => getMsgResolvingUrls(id),
         loadImage: async segment => {
           const loaded = await toDataUrl(segment, 'image/jpeg');
           if (!loaded?.dataUrl) throw new Error('参考图片加载失败，请重新附图');
@@ -1947,9 +2032,15 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
           console.log(`[bot] 🧭 图生图判意：${verdict ? '改图' : '不是'} <- ${String(text).slice(0, 30)}`);
           return verdict;
         },
-        edit: (prompt, references) => {
+        edit: async (prompt, references) => {
           console.log(`[bot] 🖌 图生图接管：${prompt.slice(0, 60)}（参考图 ${references.length} 张，共 ${Math.round(references.reduce((n, b) => n + b.length, 0) / 1024)}KB）`);
-          return imggen.editImage(prompt, references);
+          const output = await imggen.editImage(prompt, references);
+          // 引擎软拒答会「成功」地原样退回参考图（11-25 实锤疑似：改曲线几乎没动）——
+          // 单参考图字节级等值就当失败报人话，别把「没改的图」当成果发给指挥官
+          if (references.length === 1 && output.equals(references[0])) {
+            throw new Error('引擎把参考图原样退了回来（多半是措辞触了软审核），换个说法再试');
+          }
+          return output;
         },
         send: output => sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + output.toString('base64') } }, 120 * 1000)
           .then(() => saveGeneratedImage(output, 'img2img')),

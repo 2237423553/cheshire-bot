@@ -1883,7 +1883,13 @@ bot.onGroupMessage(async (event, ctx) => {
   if (beacon && featureOn('beacon', true)) {
     try {
       await ctx.reply(text(cfg.beaconReply));
-      console.log(`[bot] 寻呼信标触发 群 ${gid} <- ${userText.slice(0, 18)}  ->  ${cfg.beaconReply}`);
+      // 指挥官 2026-12-03 指示：信标应答同时发常驻贴图（assets/beacon-sticker.jpg，
+      // 柴郡脸懒猫表情包）。贴图读不到/发不出去都只降级回纯文字，绝不挡信标正事。
+      try {
+        const sticker = readFileSync(fileURLToPath(new URL('./assets/beacon-sticker.jpg', import.meta.url)));
+        await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + sticker.toString('base64') } }, 60 * 1000);
+      } catch (e) { console.warn(`[bot] 信标贴图没发出去（不碍事）：${e.message}`); }
+      console.log(`[bot] 寻呼信标触发 群 ${gid} <- ${userText.slice(0, 18)}  ->  ${cfg.beaconReply}+贴图`);
     } catch { /* 发不出去就算了 */ }
     if (!atMe) return;   // 只是喊一嗓子的话，到此为止，别再走 LLM
   }
