@@ -38,20 +38,23 @@ export function restartBot() {
   // ── 重启前备份日志（2026-11-18 指挥官令）──
   // Start-Process 的重定向会直接覆盖旧 bot.log/bot.err，出了问题就无从回溯
   // （11-18 旗袍合照诉求无声消失、想查旧日志发现已被抹掉，就是这个坑）。
-  // 备份为 bot-<当天日期>.log/.err；同一天多次重启以后一次的为准（只留当天）。
+  // 备份为 bot-<当天日期>-<时刻>.log/.err——同一天多次重启**各留快照**：
+  // 11-26 实锤「后一次覆盖前一次」把上午的排障日志吃了（指挥官抓个正着）。
   const d = new Date();
-  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const p2 = (n) => String(n).padStart(2, '0');
+  const day = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  const stamp = `${day}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
   for (const [src, tag] of [[log, 'log'], [err, 'err']]) {
     try {
       if (fs.existsSync(src) && fs.statSync(src).size > 0) {
-        fs.copyFileSync(src, path.join(__dir, `bot-${day}.${tag}`));
+        fs.copyFileSync(src, path.join(__dir, `bot-${stamp}.${tag}`));
       }
     } catch { /* 备份失败不挡重启 */ }
   }
   // 「只保留当天的」：名字带日期的备份里，非今天的顺手清掉，不堆积历史
   try {
     for (const f of fs.readdirSync(__dir)) {
-      if (/^bot-\d{4}-\d{2}-\d{2}\.(log|err)$/.test(f) && !f.includes(day)) {
+      if (/^bot-\d{4}-\d{2}-\d{2}-\d{6}\.(log|err)$/.test(f) && !f.includes(day)) {
         fs.unlinkSync(path.join(__dir, f));
       }
     }
@@ -68,6 +71,10 @@ export function restartBot() {
   ].join('; ');
   // ⚠️ stdio 全 ignore：重定向的 bun 子进程会继承父进程的 stdout 管道，
   //    一旦捕获输出，PowerShell 就会一直挂着不退出（项目老坑，见知识库下篇）。
+  // 代理环境卫生（12-05 实锤）：宿主会话注入的 HTTP_PROXY/HTTPS_PROXY 会随
+  // 会话继承到 botctl 再传给 bot 子进程——本地代理一抖 bot 全部 outbound 灭。
+  // bot 出口端点已验证全部可直连，拉起前剥掉，永远直连。
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete process.env[k];
   execFileSync('powershell', ['-NoProfile', '-Command', ps], {
     stdio: 'ignore', windowsHide: true, timeout: 60000,
   });

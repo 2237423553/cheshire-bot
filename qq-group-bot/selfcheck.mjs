@@ -12,6 +12,12 @@
 import { execFileSync } from 'node:child_process';
 import { cfg } from './config.mjs';
 
+// 代理环境卫生（12-05 实锤）：宿主会话注入的 HTTP_PROXY 会随会话继承到自检——
+// 本地代理一抖，功能自检的 LLM/搜索就全红，而 bot 本体剥了代理后其实是好的。
+// 自检要反映 bot 的真实网络处境，同样剥掉代理变量再探测。
+// ⚠️ Bun 启动时快照代理配置，运行时 delete 无效；置空串实测有效（Bun 空串=无代理）。
+for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) process.env[k] = '';
+
 // foods.mjs 用动态导入包一层 —— 万一清单文件被改坏了，自检要能报「清单加载失败」，
 // 而不是自己跟着崩掉、连体检表都打印不出来。
 let FOODS = null;

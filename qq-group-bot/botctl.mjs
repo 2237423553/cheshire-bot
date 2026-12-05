@@ -71,6 +71,10 @@ export function restartBot() {
   ].join('; ');
   // ⚠️ stdio 全 ignore：重定向的 bun 子进程会继承父进程的 stdout 管道，
   //    一旦捕获输出，PowerShell 就会一直挂着不退出（项目老坑，见知识库下篇）。
+  // 代理环境卫生（12-05 实锤）：宿主会话注入的 HTTP_PROXY/HTTPS_PROXY 会随
+  // 会话继承到 botctl 再传给 bot 子进程——本地代理一抖 bot 全部 outbound 灭。
+  // bot 出口端点已验证全部可直连，拉起前剥掉，永远直连。
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete process.env[k];
   execFileSync('powershell', ['-NoProfile', '-Command', ps], {
     stdio: 'ignore', windowsHide: true, timeout: 60000,
   });

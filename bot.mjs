@@ -26,6 +26,17 @@ import * as wife from './wife.mjs';
 import { stripInventedAppearance } from './appearanceGate.mjs';
 import { extractBvLink, summarizeVideo } from './bilibili.mjs';
 
+// ─────────── 代理环境卫生（12-05 实锤）───────────
+// 宿主（Cherry）会话注入的 HTTP_PROXY=127.0.0.1:17891 会随「从会话里重启 bot」
+// 一路继承下来——本地代理进程一抖（实测新连接 SYN_SENT 挂起），bot 的所有
+// outbound（图床/LLM/生图/TTS）跟着灭，就是 12-03 17:31 与 12-05 12:54 两波
+// 「Unable to connect」的公共根因。bot 全部出口端点已验证可直连（图床/中转/
+// thunderskill/exa 均通），启动即把代理变量置空，永远直连。
+// ⚠️ Bun 进程启动时就快照了代理配置，运行时 delete 无效；但运行时**置空串**
+// 实测有效（2026-12-05 对照实验：死代理对照组 fetch 失败、置空组 200，Bun 把
+// 空串当「无代理」）——所以必须赋 '' 而不是 delete。
+for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) process.env[k] = '';
+
 // ─────────── 限制 ───────────
 const MAX_IMAGES = 3;
 const MAX_MEDIA_BYTES = cfg.maxMediaBytes;   // 见 config.mjs（15MB 会挡掉手机拍的视频）
@@ -686,12 +697,36 @@ try {
  *  旧版 6 处复制粘贴，超时参数/贴纸时机散落，改一处漏五处；2026-11-03 私聊支持：
  *  gid 以 'pv' 开头 = 私聊会话（pv<QQ号>），走 send_private_msg）。
  *  ⚠️ timeoutMs 必须显式传（坑 35：图片 SDK 默认 30s 掐不死 highway 慢传）。 */
+/** 发送出口的网络级重试判定（12-05 实锤：QQ highway 上传「TCP connect timeout」
+ *  一击即溃，画好的图没发进群）。只磨 QQ 侧**明确回执「没传上去」**的传输家族——
+ *  重发安全；自己设的超时（SnowLumaTimeoutError）不磨：实测超时报「发送失败」时
+ *  QQ 侧可能还在传，重发有发重风险（坑 35 注）。 */
+function isSendRetryable(e) {
+  if (e?.name === 'SnowLumaTimeoutError' || e?.name === 'SnowLumaAbortError') return false;
+  return /highway|transport failed|connect timeout|unable to connect|econn|socket|connection (?:refused|reset)/i
+    .test(String(e?.message ?? e));
+}
+
 async function sendMediaSeg(gid, seg, timeoutMs) {
-  if (String(gid).startsWith('pv')) {
-    await http.raw('send_private_msg', { user_id: Number(String(gid).slice(2)), message: [seg] }, { timeoutMs });
-    return;
+  const isPv = String(gid).startsWith('pv');
+  const action = isPv ? 'send_private_msg' : 'send_group_msg';
+  const params = isPv
+    ? { user_id: Number(String(gid).slice(2)), message: [seg] }
+    : { group_id: Number(gid), message: [seg] };
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) {
+      console.warn(`[bot] 发送网络抖动（${lastErr?.message}），缓 ${attempt === 2 ? 3 : 6}s 重试（第 ${attempt}/3 把）`);
+      await new Promise((r) => setTimeout(r, attempt === 2 ? 3000 : 6000));
+    }
+    try {
+      return await http.raw(action, params, { timeoutMs });
+    } catch (e) {
+      lastErr = e;
+      if (!isSendRetryable(e)) throw e;
+    }
   }
-  await http.raw('send_group_msg', { group_id: Number(gid), message: [seg] }, { timeoutMs });
+  throw lastErr;
 }
 
 async function generateImageTool(args, gid) {
@@ -715,11 +750,21 @@ async function generateImageTool(args, gid) {
   }
   try {
     // 2~3MB 图走 highway 上传可能超过 SDK 默认 30s，实测超时报「发送失败」其实 QQ 侧还在传
-    await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
+    // ⚠️ 先落盘再发送（12-05 实锤：save 原来挂在 send 成功之后，发送失败图就直接
+    // 丢了——落盘不依赖发送成败，失败也留住档案+台账可引用）
     saveGeneratedImage(buf, 'draw');
+    await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
   } catch (e) {
     console.warn('[bot] 图片发送失败:', e.message);
-    return `图已经画好了（${Math.round(buf.length / 1024)}KB）但发到群里失败：${e.message}`;
+    // 失败原因别指望模型转告（它有时就吞了）——脚本直接发人话进群，
+    // 返回值只要它别重复报错细节（与上面生图失败同款口径）
+    try {
+      await sendMediaSeg(gid, { type: 'text', data: { text: `⚠️ 图画好了（${Math.round(buf.length / 1024)}KB）但发群没发出去喵：${humanizeError(e)}` } }, 60 * 1000);
+      return '图发送失败，失败原因已经直接发到群里了。简短回应一句即可，不要重复报错细节。';
+    } catch (e2) {
+      console.error('[bot] 失败提示也发不出去:', e2.message);
+      return `图已经画好了（${Math.round(buf.length / 1024)}KB）但发到群里失败：${humanizeError(e)}`;
+    }
   }
   // 工具路径画的图也要记进 lastDraw，否则 10 分钟内的「改一下」会捞到上上次的旧 prompt
   // （10-23 事故：雪乃烟花图走工具路径没记账，改稿路由拿两轮前的火箭 prompt 重画了火箭）
@@ -928,8 +973,9 @@ function humanizeError(e) {
     return '对端半天没回话（这次请求超时了），缓一缓再试喵';
   }
   // 连接级抖动家族（12-03 群内实锤：Bun fetch 抛「Unable to connect. Is the
-  // computer able to access the url?」直接漏群）——人话化，不漏底层英文
-  if (/unable to connect|connection (?:refused|reset)|econn(?:refused|reset|aborted)|enetunreach|fetch failed/i.test(raw)) {
+  // computer able to access the url?」直接漏群；12-05 又来 QQ highway 上传
+  // 「TCP connect timeout」）——人话化，不漏底层英文
+  if (/unable to connect|connection (?:refused|reset)|connect timeout|highway|transport failed|econn(?:refused|reset|aborted)|enetunreach|fetch failed/i.test(raw)) {
     return '连不上对方服务器（网络抖动），缓一缓再试喵';
   }
   return raw.slice(0, 100);
@@ -2081,8 +2127,8 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
           }
           return output;
         },
-        send: output => sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + output.toString('base64') } }, 120 * 1000)
-          .then(() => saveGeneratedImage(output, 'img2img')),
+        // 先落盘再发送（12-05 实锤：发送失败图就丢了）
+        send: output => { saveGeneratedImage(output, 'img2img'); return sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + output.toString('base64') } }, 120 * 1000); },
       })) return;
     } catch (e) {
       await ctx.reply(text(`图生图失败：${humanizeError(e)}`));
@@ -2156,9 +2202,9 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
 
         // 路由本身有 drewImage 语义：走到这步就必然真生成真发送，不存在嘴遁环节
         const buf = await imggen.generateImage(prompt);
-        // 大图 highway 慢传，给到 120s（坑 35）
-        await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
+        // 大图 highway 慢传，给到 120s（坑 35）；先落盘再发送（12-05 实锤同款教训）
         saveGeneratedImage(buf, 'draw');
+        await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
         const caption = isRedraw
           ? `改好啦喵～按「${drawSubj.slice(0, 30)}」重新画了一版`
           : `画好啦喵～给指挥官画的是：${drawSubj}`;
