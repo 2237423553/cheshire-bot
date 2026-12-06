@@ -1866,15 +1866,19 @@ const t0 = Date.now();
 let me = null;
 for (let n = 0; ; n++) {
   try {
-    me = await http.getLoginInfo();
+    // 探针必须带超时闸（12-06 实锤：启动等待循环曾挂死 12 小时——3000 端口当天
+    // 还被另一项目（luna-workbench，0.0.0.0:3000）撞着，怀疑探针撞进「连上不
+    // 回话」的坑后旧进程无输出停摆；5s 快速失败，循环才能持续转动）
+    me = await http.getLoginInfo({ timeoutMs: 5000 });
     break;
-  } catch {
+  } catch (e) {
     const waited = Math.round((Date.now() - t0) / 1000);
     if (n === 0) {
       console.log(`[bot] SnowLuma 未就绪（${cfg.obHttp}），等待「进程注入」中……（不设超时，注入完自动连上）`);
       console.log('[bot] 顺序随意：也可以先注入再启动机器人');
-    } else if (waited % 60 < 3) {
-      console.log(`[bot] 仍在等待 SnowLuma 注入…… 已等 ${waited}s`);
+    } else if (n % 20 === 0) {
+      // 每 ~60s 一条（3s 一轮 × 20）；原来 waited%60<3 的取模窗口在探针变慢时会整段漏空
+      console.log(`[bot] 仍在等待 SnowLuma 注入…… 已等 ${waited}s（最近报错：${e?.name ?? '?'} ${String(e?.message ?? '').slice(0, 60)}）`);
     }
     await new Promise((r) => setTimeout(r, 3000));
   }
