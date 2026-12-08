@@ -2105,27 +2105,39 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         ack: () => ctx.reply(text('收到喵，按指挥官给的图改，要等十几秒到一分钟～')),
         // 语义判意（2026-11-23 指挥官拍板）：带参考图的消息先让模型判「是不是要改图」，
         // 判完再路由。判官失灵（返回 null）由 image-edit.mjs 回退正则。
-        judge: async (text) => {
+        // 语义判意三分类（12-08 指挥官指令：所有引用一律模型判意）：
+        // edit=基于参考图改图 / draw=引用文字当素材文生图 / none=问句闲聊。
+        // 判意输入含当前消息+引用的消息全文与图片数（router 拼好传入），不再只看当前句。
+        judge: async (ctx) => {
           const m = await callLLM('imgedit-judge', [
             { role: 'system', content:
               '你是意图分类器，只输出 JSON，不输出任何其他文字。' +
-              '群友引用或附带了一张图并 @ 机器人说了下面这句话。' +
-              '判断这句话是不是要「基于这张图改图 / 以这张图为参考生成图片」的指令' +
-              '（执行会真实花钱生成图片）。' +
-              '算「是」：改成/换成/去掉/加上/重画/再生成/按照这张图画/换装/换背景/全身出镜等明确要动图或带图生成的诉求。' +
-              '算「否」：纯问句（这是什么/谁画的/生成完了吗/用什么软件）、评论夸赞、' +
-              '闲聊、与图片无关的其他诉求。' +
-              '只回复 {"edit": true} 或 {"edit": false}。' },
-            { role: 'user', content: String(text ?? '').slice(0, 300) },
+              '群友 @ 机器人发来一段话，可能附带图片或引用了一条消息（消息与引用内容都附在后面）。' +
+              '判断诉求属于哪类（执行会真实花钱生成图片）：' +
+              '{"action":"edit"}=要基于参考图改图/以图作参考生成：改成/换成/去掉/加上/重画/再生成/换装/换背景/全身出镜等要动那张图的诉求；引用或附带里有图时，画/生成类诉求默认也归这类；' +
+              '{"action":"draw"}=要凭空生成一张新图、把引用的文字内容当画作素材：引用的消息没有图、只有文字（描写/设定/聊天记录）时，「根据这个生成/画一张」属于这类；' +
+              '{"action":"none"}=纯问句（生成什么了/用什么软件/生成完了吗）、评论夸赞、闲聊、与画图无关的诉求。' +
+              '注意：引用里到底有没有图片，以「（引用内含图片 N 张）」标注为准，不要靠猜。' +
+              '只回复 {"action":"edit"} 或 {"action":"draw"} 或 {"action":"none"}。' },
+            { role: 'user', content: String(ctx ?? '').slice(0, 600) },
           ], false, { thinking: { type: 'disabled' } });
           const raw = String(m?.content ?? '');
-          const hit = /"edit"\s*:\s*(true|false)/i.exec(raw);
-          if (!hit) {
+          const b0 = raw.indexOf('{'), b1 = raw.lastIndexOf('}');
+          let verdict = null;
+          if (b0 >= 0 && b1 > b0) {
+            try {
+              const j = JSON.parse(raw.slice(b0, b1 + 1));
+              const a = String(j.action ?? '').toLowerCase();
+              if (a === 'edit' || a === 'draw' || a === 'none') verdict = a;
+              else if (j.edit === true) verdict = 'edit';
+              else if (j.edit === false) verdict = 'none';
+            } catch { /* JSON 破损按判官失灵处理 */ }
+          }
+          if (!verdict) {
             console.warn(`[bot] 图生图判官没按格式回（${raw.slice(0, 60)}），回退正则`);
             return null;
           }
-          const verdict = hit[1] === 'true';
-          console.log(`[bot] 🧭 图生图判意：${verdict ? '改图' : '不是'} <- ${String(text).slice(0, 30)}`);
+          console.log(`[bot] 🧭 图生图判意：${verdict} <- ${String(ctx).slice(0, 40)}`);
           return verdict;
         },
         edit: async (prompt, references) => {
@@ -2140,6 +2152,22 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         },
         // 先落盘再发送（12-05 实锤：发送失败图就丢了）
         send: output => { saveGeneratedImage(output, 'img2img'); return sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + output.toString('base64') } }, 120 * 1000); },
+        // 引用判意=文生图接管（12-08 指挥官指令：引用纯文字「根据这个生成…」不再
+        // 硬报「没有可用图片」——引用文字即素材，走与画图路由同一条翻译+生图管道）
+        draw: async ({ prompt: material }) => {
+          console.log('[bot] 🎨 引用判意=文生图接管：' + String(material).slice(0, 40));
+          await ctx.reply(text('收到喵，按引用的内容画，要等十几秒到一分钟～'));
+          const p = await translateDrawPrompt('drawq-' + gid, material);
+          if (!p) throw new Error('这句没翻出画图 prompt（可能不像画图诉求），换个说法再试试喵');
+          const buf = await imggen.generateImage(p);
+          // 先落盘再发送（12-05 教训同款）
+          saveGeneratedImage(buf, 'draw');
+          await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
+          lastDrawByGroup.set(String(gid).startsWith('pv') ? gid : Number(gid), { prompt: p, subj: '(引用判意画)', at: Date.now() });
+          pushHistory(gid, 'user', material, displayName(event) + '(QQ:' + event.user_id + '): ' + String(material).slice(0, 60) + ' [要求按引用内容画图]');
+          pushHistory(gid, 'assistant', '[回 ' + displayName(event) + '] [已发引用判意图] 按引用的内容画好啦');
+          await ctx.reply(text('画好啦喵～按引用的内容画的'));
+        },
       })) return;
     } catch (e) {
       await ctx.reply(text(`图生图失败：${humanizeError(e)}`));

@@ -62,35 +62,77 @@ export class ImageEditRouter {
     if (value && this.now() - value.at < this.ttl) return value.image;
     this.successes.delete(key); return null;
   }
-  async run({ event, scope, enabled, loadReply, loadImage, edit, send, ack, judge }) {
+  async run({ event, scope, enabled, loadReply, loadImage, edit, send, ack, judge, draw }) {
     const segs = Array.isArray(event.message) ? event.message : [];
     const prompt = originalEditText(event);
     const attached = segs.filter(s => s.type === 'image');
     const replies = segs.filter(s => s.type === 'reply');
     const hasRef = attached.length > 0 || replies.length > 0;
-    // ── 语义判意优先（2026-11-23 指挥官拍板）：带参考图的消息先让模型判一句
-    // 「是不是要基于这张图改图/生成」，判完再路由——正则按句式追永远追不完
-    // （五轮猫鼠游戏：漏四次+误伤一次）。判官返回：true=改图 / false=不是 / null=判官失灵。
+
+    // 引用提前解析（12-08 指挥官指令：所有引用一律模型判意——判官必须看到引用里
+    // 是文字还是图、写了什么，否则「引用文字当素材画图」会被误判成「改图没图可改」）
+    let quotedMsg = null, quotedSegs = null, quotedText = '', quotedImages = 0;
+    if (replies.length === 1) {
+      try {
+        quotedMsg = await loadReply(replies[0].data?.id);
+        if (quotedMsg) {
+          quotedSegs = Array.isArray(quotedMsg.message) ? quotedMsg.message : [];
+          quotedImages = quotedSegs.filter(s => s.type === 'image').length;
+          quotedText = quotedSegs.filter(s => s.type === 'text')
+            .map(s => (s.data?.text ?? '').trim()).filter(Boolean).join(' ').slice(0, 300);
+        }
+      } catch { /* 拉不到按空处理，候选阶段该重试重试 */ }
+    }
+
+    // 引用文字当素材走文生图（12-08 实锤：引用纯文字「根据这个生成…」被旧逻辑
+    // 硬报「引用消息没有可用图片」——没图可改就转文生图，引用文字即素材；
+    // 判官 draw / 判官 edit 但引用无图 / 判官失灵正则命中但无图，三个入口统一此口径）
+    const runDraw = async (why) => {
+      if (!enabled) throw new Error('画画业务暂停营业');
+      if (!draw) throw new Error('引用消息没有可用图片，请附上一张参考图');
+      const material = [prompt, quotedText].filter(Boolean).join('\n');
+      console.log(`[imgedit] 判意=文生图（${why}；引用图 ${quotedImages} 张）<- ${material.slice(0, 40)}`);
+      await draw({ prompt: material, quotedText });
+      return true;
+    };
+
+    // ── 语义判意优先（2026-11-23 拍板；12-08 指挥官指令扩成三分类：
+    // edit=基于参考图改图 / draw=引用文字当素材文生图 / none=问句闲聊）。
+    // 正则按句式追永远追不完（五轮猫鼠游戏：漏四次+误伤一次），判官失灵才回退正则。
+    // 兼容旧判官：true=edit / false=none。
     if (hasRef && judge) {
+      const judgeContext = replies.length
+        ? `【当前消息】${prompt}【引用的消息】${quotedText || '（引用的消息没有文字）'}（引用内含图片 ${quotedImages} 张）`
+        : `【当前消息】${prompt}（消息附带图片 ${attached.length} 张）`;
       let verdict = null;
-      try { verdict = await judge(prompt); } catch { verdict = null; }
-      if (verdict === false) return false;
-      if (verdict === true) {
-        // 判官说改就走，不再过正则（正则只是判官失灵时的回退）
-      } else if (!isEditIntent(prompt, true)) return false;   // 判官失灵 → 回退正则
+      try { verdict = await judge(judgeContext); } catch { verdict = null; }
+      if (verdict === 'none' || verdict === false) return false;
+      if (verdict === 'draw') return await runDraw('判官判为文生图');
+      if (verdict === true || verdict === 'edit') {
+        // 判官说改就走，不再过正则（正则只是判官失灵时的回退）；
+        // 引用里没图的情形走到下面候选段统一转文生图
+      } else if (!isEditIntent(prompt, hasRef)) return false;   // 判官失灵 → 回退正则
     } else if (!isEditIntent(prompt, hasRef)) return false;
     if (!enabled) throw new Error('画画业务暂停营业');
     let candidates = attached;
     if (!candidates.length && replies.length) {
       // 显式引用优先且失败不回退，避免误拿用户上次成功图。
       if (replies.length !== 1) throw new Error('请只引用一条含图片的消息');
-      const quoted = await loadReply(replies[0].data?.id);
+      if (!quotedSegs) {
+        // 判意阶段没拉到引用，这里再拉一把（loadReply=getMsgResolvingUrls 自带 3 把重试）
+        quotedMsg = await loadReply(replies[0].data?.id);
+        quotedSegs = Array.isArray(quotedMsg?.message) ? quotedMsg.message : [];
+      }
       // 群聊校验归属（防跨群拿图）；私聊只有白名单指挥官和机器人两个人，
       // 引用什么都算本人授权——旧 pv 归属校验因 get_msg 字段形状差异必误杀
       // （11-23 实锤：私聊引用自己的图报「无法确认私聊引用图片归属」），直接放开
-      if (!String(scope).startsWith('pv') && quoted?.group_id != null && String(quoted.group_id) !== String(scope)) throw new Error('引用图片不属于当前会话');
-      candidates = (Array.isArray(quoted?.message) ? quoted.message : []).filter(s => s.type === 'image');
-      if (!candidates.length) throw new Error('引用消息没有可用图片，请附上一张参考图');
+      if (!String(scope).startsWith('pv') && quotedMsg?.group_id != null && String(quotedMsg.group_id) !== String(scope)) throw new Error('引用图片不属于当前会话');
+      candidates = quotedSegs.filter(s => s.type === 'image');
+      if (!candidates.length) {
+        // 12-08 指挥官指令：引用里没图不再硬报错挡路——画/生成诉求机械转文生图
+        // （引用文字即素材），判官与正则两个入口统一此口径
+        return await runDraw('引用内无图，按画/生成诉求转文生图');
+      }
     }
     // 多图支持（2026-11-23 指挥官指示）：官方 edits 端点最多 16 张参考图，
     // 多图合照/对比场景直接全收，不再「首版仅单张」。

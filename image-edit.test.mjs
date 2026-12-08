@@ -127,4 +127,34 @@ assert.equal(await judgeRun(event('u4', [{type:'text',data:{text:'改图加上�
 assert.equal(judgeCalls.length, 2);
 // 判官抛异常同失灵处理
 assert.equal(await judgeRun(event('u5', [{type:'text',data:{text:'真可爱'}},{type:'image'}]), undefined), false);
+// ── 12-08 指挥官指令回归：所有引用一律模型判意；引用纯文字不再硬报「没有可用图片」──
+const drawCalls = [];
+const drawRun = (e, verdict, extra = {}) => router.run({
+  event: e, scope: e.group_id ?? `pv${e.user_id}`, enabled: true,
+  loadReply: async id => extra.reply, loadImage: async () => image,
+  edit: async () => { throw new Error('must-not-edit'); },
+  send: async () => {},
+  draw: async (m) => { drawCalls.push(m); },
+  judge: async () => verdict,
+  ...extra,
+});
+const quoteTextReply = { group_id: 10, message: [{ type: 'text', data: { text: '主人的文字素材' } }] };
+// 判官判 draw → 文生图接管，素材=当前话+引用文字
+await drawRun(event('u6', [{ type: 'text', data: { text: '根据这个生成一个平胸社畜女回忆时的样子' } }, { type: 'reply', data: { id: 'q' } }]), 'draw', { reply: quoteTextReply });
+assert.equal(drawCalls.length, 1);
+assert.match(drawCalls[0].prompt, /根据这个生成/);
+assert.match(drawCalls[0].prompt, /主人的文字素材/);
+// 旧判官（legacy true）+ 引用无图 → 同口径转文生图（旧逻辑此处硬报「引用消息没有可用图片」）
+await drawRun(event('u7', [{ type: 'text', data: { text: '按照这个聊天记录生成一张图' } }, { type: 'reply', data: { id: 'q' } }]), true, { reply: { group_id: 10, message: [{ type: 'text', data: { text: '聊天记录内容' } }] } });
+assert.equal(drawCalls.length, 2);
+assert.match(drawCalls[1].prompt, /聊天记录内容/);
+// 判官失灵（null）+ 正则命中 + 引用无图 → 同口径转文生图
+await drawRun(event('u8', [{ type: 'text', data: { text: '按照这个聊天记录生成一张图' } }, { type: 'reply', data: { id: 'q' } }]), null, { reply: { group_id: 10, message: [{ type: 'text', data: { text: '素材' } }] } });
+assert.equal(drawCalls.length, 3);
+// 判官判 none → 放行正常对话，不烧钱
+assert.equal(await drawRun(event('u9', [{ type: 'text', data: { text: '根据这个生成一个X了吗' } }, { type: 'image' }]), 'none'), false);
+// 引用纯文字 + 判官 draw + 跨群引用 → 归属校验不适用于纯文字（无图可拿），正常文生图
+await drawRun(event('u10', [{ type: 'text', data: { text: '根据这个画一张' } }, { type: 'reply', data: { id: 'q' } }]), 'draw', { reply: { group_id: 11, message: [{ type: 'text', data: { text: '他群素材' } }] } });
+assert.equal(drawCalls.length, 4);
+assert.match(drawCalls[3].prompt, /他群素材/);
 console.log('image-edit offline tests passed');
