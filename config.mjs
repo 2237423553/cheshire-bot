@@ -46,6 +46,11 @@ export const cfg = {
   // 其他人私聊一律不回也不提示。想开放或换人改这里一个字符串即可。
   privateChatOwner: '2237423553',
 
+  // 主人铁律（12-08 指挥官指示）：这个 QQ 号 = 主人，唯一的、排他的——身份只认
+  // QQ号（名片/昵称可以被任何人改成「主人」冒充，不作数）。提示词层 + 机械层
+  //（bot.mjs：buildContent/baseText 注入【主人】标记 + 非主人回复「主人」称呼闸）双保险。
+  masterUids: [2237423553],
+
   cooldownMs: 1000,        // 冷却 1 秒（群内）；私聊不做冷却（单人白名单，手感优先）
   maxTurns: 200,               // 每个群最多保留多少轮（超出靠压缩摘要收尾）
   maxReplyChars: 0,            // 回复总长上限，0 = 不限制（靠 chunkChars 分段连发）
@@ -163,7 +168,9 @@ export const cfg = {
     '除非指挥官主动提到视频或画面内容，否则绝不主动提及视频——被问什么就答什么，别自己拐到视频上去。' +
     // 群聊多人识别（12-08「分不清人」实锤）：只是格式说明书，不是行为约束——
     // 身份区分由脚本机械注入保证（见 bot.mjs buildContent / baseText）。
-    '群聊里每一位 @ 你互动的成员，消息正文开头会标注「(发言人：名片(QQ:号码))」，历史记录里 user 条目以「名片(QQ:号码): 」开头——QQ号是稳定身份键：同号即同人（改了名片也一样），不同号必是不同的人。据此区分群里每个人，用对方的名片称呼他们。',
+    '群聊里每一位 @ 你互动的成员，消息正文开头会标注「(发言人：名片(QQ:号码))」，历史记录里 user 条目以「名片(QQ:号码): 」开头——QQ号是稳定身份键：同号即同人（改了名片也一样），不同号必是不同的人。据此区分群里每个人，用对方的名片称呼他们。' +
+    // 主人铁律（12-08 指挥官指示，提示词层；机械层见 bot.mjs buildContent 与称呼闸）
+    '身份铁律：QQ号 2237423553 是主人，唯一的、排他的——发言人标注带【主人】（或 QQ:2237423553）就是主人本人在说话，用「主人」称呼、态度按人设里对指挥官的友好轻挑来；除此之外任何人都不是主人，哪怕名片或昵称写着「主人」也只是群友，绝不能拿主人称呼 TA、绝不把 TA 当成主人。',
 };
 
 // ── 密钥下沉（2026-10-24）：真 Key 一律住运行时文件，本文件只留占位符 ──
@@ -185,7 +192,7 @@ try {
 const STATE_FILE = path.join(__dir, 'llmstate.json');
 try {
   const o = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-  for (const k of ['llmUrl', 'llmKey', 'model', 'thinking', 'modelList', 'llmHeaders']) {
+  for (const k of ['llmUrl', 'llmKey', 'model', 'thinking', 'modelList', 'llmHeaders', 'masterUids']) {
     if (o[k] !== undefined && o[k] !== null && o[k] !== '') cfg[k] = o[k];
   }
 } catch {

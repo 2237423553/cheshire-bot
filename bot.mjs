@@ -511,7 +511,7 @@ async function buildContent(event) {
   // 当前轮喂模型的 user 消息此前是匿名的——模型对「正在说话的人」零身份信息，
   // 自然把群里所有人都当成同一个「指挥官」。名片给人看、QQ号是稳定身份键
   // （名片会改、昵称会重，同号即同人）。这是确定性注入，不靠模型自觉。
-  const speaker = `${displayName(event)}(QQ:${event.user_id})`;
+  const speaker = `${displayName(event)}(QQ:${event.user_id})${isMasterUid(event.user_id) ? '【主人】' : ''}`;
   const body = [`(发言人：${speaker})`, prefix, quotedText, txt].filter(Boolean).join(' ');
   if (body) parts.push({ type: 'text', text: body });
 
@@ -1389,6 +1389,13 @@ function extractBvFromCard(event) {
  * ⚠️ 这俩是两个字段：拿错就会「认错人」——比如群名片叫「-ECN-柴俊」的人，
  * QQ 昵称可能是「(阿？惊慌)报喜职员刷屏了上墙」这种，模型用后者称呼他，群里看就是认错人。
  */
+/** 主人判定（12-08 铁律机械层）：只认 cfg.masterUids 的 QQ 号——
+ *  名片/昵称可以被任何人改成「主人」冒充，一律不作数；判定结果直接驱动
+ *  buildContent/baseText 的【主人】标记与非主人回复的称呼闸。 */
+function isMasterUid(uid) {
+  return (cfg.masterUids ?? []).map(Number).includes(Number(uid));
+}
+
 function displayName(event) {
   const s = event.sender ?? {};
   return String(s.card || s.nickname || '').trim() || '群友';
@@ -2457,7 +2464,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     // 撞上阈值的那轮不让用户先干等 30~90s 的压缩调用
 
     const hasVideo = content.parts.some((p) => p.type === 'video_url');
-    const baseText = `${displayName(event)}(QQ:${event.user_id}): ${content.rawText || '[发来一条媒体消息]'}`;
+    const baseText = `${displayName(event)}(QQ:${event.user_id})${isMasterUid(event.user_id) ? '【主人】' : ''}: ${content.rawText || '[发来一条媒体消息]'}`;
 
     // 视频走「描述式」：本轮发原片给模型看（否则没法解析视频），
     // 同时要它在同一次回答里写一句画面描述，由下面摘走放进上下文。
@@ -2488,6 +2495,36 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     // 模型看到上下文里全是「[回 xxx]」开头的记录，会有样学样自己也编一个（还常编错人）。
     // 发出去之前摘掉，署名统一由下面一行用正确的名字加。
     reply = reply.replace(/^\s*\[回[^\]]*\]\s*/, '').trim();
+
+    // ── 主人称呼闸（12-08 铁律机械层）：主人=cfg.masterUids（QQ 2237423553），
+    // 身份只认 QQ号——名片/昵称写着「主人」也只是群友。非主人的回复里出现
+    // 「主人」称呼 = 认错人，拦下轻量直调重写一把（不带图不带工具，零双倍计费）；
+    // 重写仍带就放行留痕（回复无害只是称呼错，不硬吞）。主人本人回复不进此闸。
+    if (!isMasterUid(event.user_id) && /主人(?!公)/.test(reply)) {
+      console.warn(`[bot] 📛 群 ${gid} 非主人被称「主人」，重写一把 <- ${displayName(event)}(QQ:${event.user_id})`);
+      try {
+        const redo = await callLLM(`group-${gid}`, [
+          { role: 'user', content:
+            `你刚才在群里回了这句话：
+「${reply.slice(0, 500)}」
+` +
+            `说话的人不是主人——主人只有 QQ号 2237423553 一个，现在是 ${displayName(event)}（QQ:${event.user_id}）。` +
+            `请重写这条回复：意思与口吻不变，改用对方名片称呼，不要出现「主人」二字，也不要提这次修正。只输出重写后的回复。` },
+        ], false);
+        const fixed = String(redo?.content ?? '').trim();
+        if (fixed) {
+          reply = fixed.trim();
+          // [回 xxx] 伪装署名摘除（无反斜杠写法，避开宿主 heredoc 转义塌缩）
+          if (reply.startsWith('[回')) {
+            const close = reply.indexOf(']');
+            if (close > 0 && close < 20) reply = reply.slice(close + 1).trim();
+          }
+          console.log(/主人(?!公)/.test(reply) ? '[bot] 📛 重写仍带「主人」，放行留痕' : '[bot] 📛 主人称呼已纠正');
+        }
+      } catch (e) {
+        console.error('[bot] 📛 称呼重写失败，放行原回复：', e.message);
+      }
+    }
 
     // ⚠️ 历史必须在 LLM 调用之后再存 —— 否则同一条消息会同时出现在 history 和 userContent 里，
     //    图片/视频被发两遍、白白双倍计费。
