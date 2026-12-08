@@ -505,9 +505,14 @@ async function buildContent(event) {
   const kinds = parts.map((p) => ({ image_url: '图片', audio_url: '语音', video_url: '视频' })[p.type]).filter(Boolean);
 
   const prefix = kinds.length
-    ? `(群友发来：${[...new Set(kinds)].join('、')}${fromHistory ? '，来自刚才的消息' : ''})`
+    ? `(发来：${[...new Set(kinds)].join('、')}${fromHistory ? '，来自刚才的消息' : ''})`
     : '';
-  const body = [prefix, quotedText, txt].filter(Boolean).join(' ');
+  // 发言人身份硬注入（12-08「分不清人」实锤）：历史里的名字是事后才拼的，
+  // 当前轮喂模型的 user 消息此前是匿名的——模型对「正在说话的人」零身份信息，
+  // 自然把群里所有人都当成同一个「指挥官」。名片给人看、QQ号是稳定身份键
+  // （名片会改、昵称会重，同号即同人）。这是确定性注入，不靠模型自觉。
+  const speaker = `${displayName(event)}(QQ:${event.user_id})`;
+  const body = [`(发言人：${speaker})`, prefix, quotedText, txt].filter(Boolean).join(' ');
   if (body) parts.push({ type: 'text', text: body });
 
   // rawText = 用户真实说的话（不含「群友发来：图片」这类前缀），
@@ -1143,7 +1148,9 @@ async function compressHistory(gid) {
   const keep = arr.slice(-cfg.keepRecent);
   const old = arr.slice(0, arr.length - cfg.keepRecent);
   // 用纯文字版拼摘要稿：m.content 可能是 parts 数组，直接插字符串会变成 [object Object]
-  const transcript = old.map((m) => `${m.role === 'user' ? '群友' : '柴郡'}: ${m.text ?? m.content}`).join('\n');
+  // user 条目 text 自带「名片(QQ号): 」身份前缀（12-08 起机械注入），直接透传保身份，
+  // 不再套「群友:」外壳把名字抹掉；assistant 侧仍需柴郡标签。
+  const transcript = old.map((m) => (m.role === 'user' ? `${m.text ?? m.content}` : `柴郡: ${m.text ?? m.content}`)).join('\n');
 
   try {
     // 不走 askLLM（10-24 评审）：askLLM 会套 systemPrompt 人设（摘要可能带喵味）
@@ -1841,7 +1848,7 @@ async function handleBilibili(link, userText, event, ctx, gid) {
     bvCacheSet(key, { at: Date.now(), text: reply });
 
     // 进上下文：之后群里能接着追问这部视频的内容（纯文字，不重传视频）
-    pushHistory(gid, 'user', `分享B站视频《${r.title}》${question ? ` 并问：${question}` : ''}`, true);
+    pushHistory(gid, 'user', `${displayName(event)}(QQ:${event.user_id}): 分享B站视频《${r.title}》${question ? ` 并问：${question}` : ''}`);
     pushHistory(gid, 'assistant', `[回 ${displayName(event)}] ${reply}`);
 
     // 长总结分段连发（和主回复同一套节流）
@@ -2422,7 +2429,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     // 撞上阈值的那轮不让用户先干等 30~90s 的压缩调用
 
     const hasVideo = content.parts.some((p) => p.type === 'video_url');
-    const baseText = `${displayName(event)}: ${content.rawText || '[发来一条媒体消息]'}`;
+    const baseText = `${displayName(event)}(QQ:${event.user_id}): ${content.rawText || '[发来一条媒体消息]'}`;
 
     // 视频走「描述式」：本轮发原片给模型看（否则没法解析视频），
     // 同时要它在同一次回答里写一句画面描述，由下面摘走放进上下文。
