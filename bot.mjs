@@ -25,6 +25,7 @@ import * as tts from './tts.mjs';
 import * as wife from './wife.mjs';
 import { stripInventedAppearance } from './appearanceGate.mjs';
 import { extractBvLink, summarizeVideo } from './bilibili.mjs';
+import * as grok from './grok.mjs';
 
 // ─────────── 代理环境卫生（12-05 实锤）───────────
 // 宿主（Cherry）会话注入的 HTTP_PROXY=127.0.0.1:17891 会随「从会话里重启 bot」
@@ -585,6 +586,87 @@ const TOOLS = [
     },
   },
 ];
+
+// ── Grok 实时联网搜索（12-09 指挥官接入，付费 0.06 元/次）──
+let grokCount = 0;
+let grokCountDate = '';
+function grokQuotaOk() {
+  const day = todayKey();
+  if (grokCountDate !== day) { grokCount = 0; grokCountDate = day; }
+  if (cfg.grokSearchDailyLimit > 0 && grokCount >= cfg.grokSearchDailyLimit) return false;
+  grokCount++;
+  return true;
+}
+
+function formatSearchResults(results) {
+  return results
+    .map((r, i) => `${i + 1}. ${r.title || '(无标题)'}
+   ${r.snippet || '(无摘要)'}
+   ${r.url}`)
+    .join('\n');
+}
+
+/** #搜索 / #搜推 处理器：Grok 检索 → 结果喂模型整理成人话（挂了就贴原始列表兜底） */
+async function handleGrokSearch(kind, q, event, ctx, gid) {
+  if (!q) {
+    await sendReply(ctx, kind === 'x'
+      ? "用法：#搜推 <内容>\n例：#搜推 Grok 最新版本"
+      : "用法：#搜索 <内容>\n例：#搜索 今天的科技新闻", { strip: false });
+    return;
+  }
+  if (!grokQuotaOk()) {
+    await ctx.reply(text(`Grok 搜索已达今日上限（${cfg.grokSearchDailyLimit} 次），明天再来喵`));
+    return;
+  }
+  const n = grokCount;
+  console.log(`[bot] 🦇 Grok${kind === 'x' ? '/X' : ''}搜索 会话 ${gid} <- ${q.slice(0, 30)}（今日第 ${n} 次）`);
+  await ctx.reply(text(kind === 'x' ? '去 X 上翻新鲜的喵，Grok 实时检索要 10~30 秒…' : '去问 Grok 了喵，实时检索要 10~30 秒…'));
+  let results;
+  try {
+    results = kind === 'x' ? await grok.searchX(q) : await grok.searchWeb(q);
+  } catch (e) {
+    console.error('[bot] Grok 搜索失败:', e.message);
+    await ctx.reply(text(`Grok 搜索翻车了喵：${humanizeError(e)}`));
+    return;
+  }
+  if (!results.length) {
+    await ctx.reply(text('Grok 搜了个寂寞，啥也没搜到喵……换个关键词试试？'));
+    return;
+  }
+  // 结果喂给模型整理成人话答案（带来源编号）；模型这条路挂了就把原始列表直接贴出来兜底
+  const listing = results
+    .map((r, i) => `[${i + 1}] ${r.title}
+${r.snippet}
+来源: ${r.url}`)
+    .join('\n\n')
+    .slice(0, 4000);
+  let answer = '';
+  try {
+    const m = await callLLM('grok-search', [
+      { role: 'system', content:
+        '你收到一次实时联网搜索的结果。请基于这些结果回答用户的问题：' +
+        '中文回答、简洁有条理；重要结论在句尾标注来源编号（如 [1]）；' +
+        '结果不足以回答就如实说，绝不编造。' },
+      { role: 'user', content: `问题：${q}
+
+搜索结果：
+${listing}` },
+    ], false);
+    answer = cleanToolArtifacts(m?.content ?? '').trim();
+  } catch (e) {
+    console.error('[bot] Grok 搜索结果整理失败，直接贴原始列表：', e.message);
+  }
+  if (answer && !CANNED_REFUSAL_RE.test(answer)) {
+    await sendReply(ctx, `🔎 ${answer}`, { strip: cfg.stripMarkdown });
+  } else {
+    await sendReply(ctx, `🔎 「${q.slice(0, 30)}」的搜索结果：
+${formatSearchResults(results.slice(0, 5))}`, { strip: false });
+  }
+  console.log(`[bot] 🦇 Grok 搜索 -> ${results.length} 条，答案 ${answer.length} 字`);
+  // 进上下文：之后群里能接着追问这次搜到的东西（历史条目带名片+QQ号身份）
+  pushHistory(gid, 'user', `[Grok搜索] ${q}`, `${displayName(event)}(QQ:${event.user_id}): [Grok搜索] ${q.slice(0, 60)}`);
+  if (answer) pushHistory(gid, 'assistant', `[回 ${displayName(event)}] [Grok搜索结果] ${answer.slice(0, 200)}`);
+}
 
 let searchCount = 0;        // 当日搜索计数（简单保护）
 let searchCountDate = '';   // 计数所属日期 —— 跨天归零，「每日」限额才名副其实
@@ -1420,6 +1502,18 @@ function parseWtCommand(raw) {
 }
 
 /**
+ * #搜索 / #搜推：带参数指令（12-09 指挥官接入的 Grok 实时联网搜索）。
+ * #搜索=网页搜索；#搜推（/ #x搜索 / #推特搜索）=X（推特）平台实时检索。
+ */
+function parseGrokSearchCommand(raw) {
+  const m = /^[#＃]\s*(搜索|网页搜索|搜推|x搜索|推特搜索)(?:[\s　]+([\s\S]+))?$/.exec(String(raw ?? '').trim());
+  if (!m) return null;
+  const t = m[1];
+  const kind = (t === '搜推' || t.toLowerCase() === 'x搜索' || t === '推特搜索') ? 'x' : 'web';
+  return { kind, q: (m[2] ?? '').trim() };
+}
+
+/**
  * 今日老婆 / 签到 / 本命老婆（旧版 project_g2_3.py 的同名功能接回）。
  * 沿用旧版触发词，整句精确匹配；# 前缀可带可不带（与 COMMANDS 习惯一致）。
  * 返回 { kind: 'today' | 'today2' | 'checkin' | 'fate', arg? }，不命中 null。
@@ -1902,6 +1996,7 @@ console.log(`[bot] 模型=${cfg.model}  思考=${thinkingLabel()}  冷却=${cfg.
 console.log(`[bot] 触发：群内 @ 我 · 或喊「${cfg.beaconTrigger}」（寻呼信标 ->「${cfg.beaconReply}」，不用 @、不耗 token）`);
 console.log(`[bot] 指令：#上下文（查记忆） · #压缩（手动压缩） · #清空（清记忆） · #模型（查模型）——不耗 token`);
 console.log('[bot]      #战绩 <玩家名>（战争雷霆 K/D / 胜率，走 Thunderskill）');
+console.log(`[bot]      #搜索 <内容>（Grok 实时联网）/ #搜推 <内容>（X 平台检索）——每次 0.06 元，日限 ${cfg.grokSearchDailyLimit} 次`);
 console.log(`[bot]      #吃什么（从 ${foodCount()} 道菜里真随机抽早/中/晚三餐，模型只写推荐语）`);
 try {
   console.log(`[bot]      今日老婆 / 今日老婆2 / 签到 / 本命老婆 <名字>（从 ${wife.wifeCount()} 位里抽，魔方记账，不走 LLM）`);
@@ -2046,6 +2141,18 @@ async function routeMatters(event, ctx, gid, userText, atMe, cmd, bvLink) {
     } catch (e) {
       console.error('[bot] #战绩 出错：', e.message);
       try { await ctx.reply(text(`⚠️ ${e.message}`)); } catch { /* 发不出去就算了 */ }
+    }
+    return;
+  }
+
+  // ── #搜索 / #搜推：Grok 实时联网搜索（12-09 指挥官接入，付费 0.06 元/次）──
+  const grokCmd = parseGrokSearchCommand(userText);
+  if (grokCmd) {
+    try {
+      await handleGrokSearch(grokCmd.kind, grokCmd.q, event, ctx, gid);
+    } catch (e) {
+      console.error('[bot] #搜索 出错：', e.message);
+      try { await ctx.reply(text(`⚠️ 搜索出错：${humanizeError(e)}`)); } catch { /* 发不出去就算了 */ }
     }
     return;
   }

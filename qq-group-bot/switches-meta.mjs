@@ -10,6 +10,7 @@
 // ═══════════════════════════════════════════════════════════════════════
 export const SWITCHES = [
   { key: 'search', label: '搜索', def: true },
+  { key: 'grokSearch', label: 'Grok搜索', def: true },
   { key: 'imggen', label: '画画', def: true },
   { key: 'bilibili', label: 'B站总结', def: true },
   { key: 'vidgenEnabled', label: '生视频', def: 'config' },

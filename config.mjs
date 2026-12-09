@@ -156,6 +156,11 @@ export const cfg = {
   fetchTextChars: 3000,        // 网页正文最多抓多少字
   maxToolRounds: 3,            // 单次回复最多几轮工具调用（防失控）
   searchDailyLimit: 100,       // 每日搜索次数上限（0 = 不限）
+  grokSearchDailyLimit: 30,    // Grok 实时搜索每日上限（12-09 接入，付费 0.06 元/次，0 = 不限）
+  // Grok 搜索专用 KEY（12-09）：接入文档要求「用本分组的 KEY」——现有 imggenKey
+  // 的分组没有 Web Search 权限（实测 404 not supported）。填入有权限分组的 KEY 即生效；
+  // 没填（占位符状态）自动回落 imggenKey。密钥住 mediaapi.json（面板卡）或 secrets.json。
+  grokKey: 'sk-在这里填Grok搜索的分组KEY',
 
   // ── 上下文自动压缩 ──
   contextTokenLimit: 120000,   // 上下文 token 上限（MiMo 资料标称 1M，可自行调高）
@@ -179,7 +184,7 @@ export const cfg = {
 const SECRET_FILE = path.join(__dir, 'secrets.json');
 try {
   const o = JSON.parse(fs.readFileSync(SECRET_FILE, 'utf8'));
-  for (const k of ['llmKey', 'obHttpToken', 'obWsToken']) {
+  for (const k of ['llmKey', 'obHttpToken', 'obWsToken', 'grokKey']) {
     if (typeof o[k] === 'string' && o[k] !== '') cfg[k] = o[k];
   }
 } catch {
@@ -204,7 +209,7 @@ try {
 // ★ 白名单导出成 MEDIA_OVERRIDE_KEYS（面板 api-panel.mjs 从这里 import）——
 //   之前 bot/面板两处手抄已经漂移（面板漏了 TTS 三键），加键只改这里（10-30 评审）
 export const MEDIA_OVERRIDE_KEYS = [
-  'imggenUrl', 'imggenKey', 'imggenModel', 'imggenSize',
+  'imggenUrl', 'imggenKey', 'imggenModel', 'imggenSize', 'grokKey',
   'imggenEditUrl', 'imggenEditProtocol',
   'vidgenUrl', 'vidgenKey', 'vidgenModel', 'vidgenMaxSeconds',
   'ttsUrl', 'ttsKey', 'ttsModel', 'ttsVoiceDesign', 'ttsVoice',
