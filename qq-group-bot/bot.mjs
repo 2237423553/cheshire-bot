@@ -600,7 +600,7 @@ function grokQuotaOk() {
 
 function formatSearchResults(results) {
   return results
-    .map((r, i) => `${i + 1}. ${r.title || '(无标题)'}
+    .map((r, i) => `${i + 1}${r.via === 'x' ? '(X)' : '(网)'}. ${r.title || '(无标题)'}
    ${r.snippet || '(无摘要)'}
    ${r.url}`)
     .join('\n');
@@ -619,11 +619,12 @@ async function handleGrokSearch(kind, q, event, ctx, gid) {
     return;
   }
   const n = grokCount;
-  console.log(`[bot] 🦇 Grok${kind === 'x' ? '/X' : ''}搜索 会话 ${gid} <- ${q.slice(0, 30)}（今日第 ${n} 次）`);
+  console.log(`[bot] 🦇 Grok${kind === 'x' ? '/X' : '双路'}搜索 会话 ${gid} <- ${q.slice(0, 30)}（今日第 ${n} 次）`);
   await ctx.reply(text(kind === 'x' ? '去 X 上翻新鲜的喵，Grok 实时检索要 10~30 秒…' : '去问 Grok 了喵，实时检索要 10~30 秒…'));
   let results;
   try {
-    results = kind === 'x' ? await grok.searchX(q) : await grok.searchWeb(q);
+    // #搜索 = web+X 双路合并（12-10 指挥官指令）；#搜推 仍纯 X 深挖
+    results = kind === 'x' ? await grok.searchX(q) : await grok.searchBoth(q);
   } catch (e) {
     console.error('[bot] Grok 搜索失败:', e.message);
     await ctx.reply(text(`Grok 搜索翻车了喵：${humanizeError(e)}`));
@@ -635,7 +636,7 @@ async function handleGrokSearch(kind, q, event, ctx, gid) {
   }
   // 结果喂给模型整理成人话答案（带来源编号）；模型这条路挂了就把原始列表直接贴出来兜底
   const listing = results
-    .map((r, i) => `[${i + 1}] ${r.title}
+    .map((r, i) => `[${i + 1}${r.via === 'x' ? '·X' : '·网'}] ${r.title}
 ${r.snippet}
 来源: ${r.url}`)
     .join('\n\n')
@@ -646,7 +647,8 @@ ${r.snippet}
       { role: 'system', content:
         '你收到一次实时联网搜索的结果。请基于这些结果回答用户的问题：' +
         '中文回答、简洁有条理；重要结论在句尾标注来源编号（如 [1]）；' +
-        '结果不足以回答就如实说，绝不编造。' },
+        '结果不足以回答就如实说，绝不编造。' +
+        '结果标题前的「·网」=普通网页、「·X」=X（推特）帖子，回答标注来源时一并区分说明。' },
       { role: 'user', content: `问题：${q}
 
 搜索结果：
@@ -1996,7 +1998,7 @@ console.log(`[bot] 模型=${cfg.model}  思考=${thinkingLabel()}  冷却=${cfg.
 console.log(`[bot] 触发：群内 @ 我 · 或喊「${cfg.beaconTrigger}」（寻呼信标 ->「${cfg.beaconReply}」，不用 @、不耗 token）`);
 console.log(`[bot] 指令：#上下文（查记忆） · #压缩（手动压缩） · #清空（清记忆） · #模型（查模型）——不耗 token`);
 console.log('[bot]      #战绩 <玩家名>（战争雷霆 K/D / 胜率，走 Thunderskill）');
-console.log(`[bot]      #搜索 <内容>（Grok 实时联网）/ #搜推 <内容>（X 平台检索）——每次 0.06 元，日限 ${cfg.grokSearchDailyLimit} 次`);
+console.log(`[bot]      #搜索 <内容>（Grok 网页+X 双路合并）/ #搜推 <内容>（仅 X 平台检索）——#搜索每次两路合计 0.12 元，日限 ${cfg.grokSearchDailyLimit} 次`);
 console.log(`[bot]      #吃什么（从 ${foodCount()} 道菜里真随机抽早/中/晚三餐，模型只写推荐语）`);
 try {
   console.log(`[bot]      今日老婆 / 今日老婆2 / 签到 / 本命老婆 <名字>（从 ${wife.wifeCount()} 位里抽，魔方记账，不走 LLM）`);

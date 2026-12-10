@@ -59,3 +59,26 @@ async function grokSearch(url, query, maxResults) {
 
 export function searchWeb(query, maxResults = 8) { return grokSearch(WEB_URL, query, maxResults); }
 export function searchX(query, maxResults = 8) { return grokSearch(X_URL, query, maxResults); }
+
+/** 双路合并搜索（12-10 指挥官指令：grok-web-search 与 grok-x-search 一起搜）——
+ *  web 与 X 并行 allSettled，一路挂另一路活着就带部分结果走，两路全灭才抛人话。
+ *  每条结果带 via 标记（web/x），交给模型区分来源。 */
+export async function searchBoth(query, maxEach = 6) {
+  const [w, x] = await Promise.allSettled([searchWeb(query, maxEach), searchX(query, maxEach)]);
+  const web = w.status === 'fulfilled' ? w.value.map((r) => ({ ...r, via: 'web' })) : [];
+  const xs = x.status === 'fulfilled' ? x.value.map((r) => ({ ...r, via: 'x' })) : [];
+  if (!web.length && !xs.length) {
+    const why = [w.reason?.message, x.reason?.message].filter(Boolean).join('；');
+    throw new Error(why || '两路搜索都失败了');
+  }
+  if (w.status === 'rejected') console.warn('[grok] web 路挂了（X 路活着）：', w.reason?.message);
+  if (x.status === 'rejected') console.warn('[grok] X 路挂了（web 路活着）：', x.reason?.message);
+  // 交错合并：web/x 轮流取，两路来源在结果里均匀分布
+  const merged = [];
+  const maxLen = Math.max(web.length, xs.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (web[i]) merged.push(web[i]);
+    if (xs[i]) merged.push(xs[i]);
+  }
+  return merged;
+}
