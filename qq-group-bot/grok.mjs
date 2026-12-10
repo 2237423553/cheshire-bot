@@ -13,8 +13,8 @@ function grokKey() {
   return k && !k.includes('在这里填') ? k : cfg.imggenKey;
 }
 
-const WEB_URL = 'https://www.sui-xiang.net/v1/web_search';
-const X_URL = 'https://www.sui-xiang.net/v1/x_search';
+const WEB_URL = 'https://www.sui-xiang.vip/v1/web_search';
+const X_URL = 'https://www.sui-xiang.vip/v1/x_search';
 
 async function grokSearch(url, query, maxResults) {
   let lastErr = '';
