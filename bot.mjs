@@ -1057,17 +1057,22 @@ function stripFakeDrawMark(s) {
  *  其它错误大多是我们自己抛的普通话，原样展示只截断。详细原文一律靠 console.error。 */
 function humanizeError(e) {
   const raw = String(e?.message ?? e);
+  let human;
   if (e?.name === 'TimeoutError' || e?.name === 'AbortError'
     || e?.kind === 'timeout' || /The operation (?:timed out|was aborted)/i.test(raw)) {
-    return '对端半天没回话（这次请求超时了），缓一缓再试喵';
+    human = '对端半天没回话（这次请求超时了），缓一缓再试喵';
+  } else if (/unable to connect|connection (?:refused|reset)|connect timeout|highway|transport failed|econn(?:refused|reset|aborted)|enetunreach|fetch failed/i.test(raw)) {
+    // 连接级抖动家族（12-03 群内实锤：Bun fetch 抛「Unable to connect. Is the
+    // computer able to access the url?」直接漏群；12-05 又来 QQ highway 上传
+    // 「TCP connect timeout」）——人话化
+    human = '连不上对方服务器（网络抖动），缓一缓再试喵';
+  } else {
+    human = raw.slice(0, 100);
   }
-  // 连接级抖动家族（12-03 群内实锤：Bun fetch 抛「Unable to connect. Is the
-  // computer able to access the url?」直接漏群；12-05 又来 QQ highway 上传
-  // 「TCP connect timeout」）——人话化，不漏底层英文
-  if (/unable to connect|connection (?:refused|reset)|connect timeout|highway|transport failed|econn(?:refused|reset|aborted)|enetunreach|fetch failed/i.test(raw)) {
-    return '连不上对方服务器（网络抖动），缓一缓再试喵';
-  }
-  return raw.slice(0, 100);
+  // 原话直达（12-10 指挥官指令：报错回复必须带上游返回的原话，方便直接甩给
+  // 服务商核对）。透传情形（人话=原话本身）不重复带；原话截 300 防刷屏。
+  if (human !== raw.slice(0, 100)) human += '\n〔原话〕' + raw.slice(0, 300);
+  return human;
 }
 
 /** 拆出末尾的「语气指令：…」行（动态语气，10-23 上线：防每条语音一个腔调）。
@@ -2696,7 +2701,8 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     console.error(`[bot] 群 ${gid} 出错：`, e?.message ?? e);
     // 出错也要回一句，别让群里静悄悄（媒体过大、接口拒收时尤其需要）
     try {
-      await ctx.reply(text(`柴郡这边卡住了一下喵：${String(msg).slice(0, 80)}`));
+      // 原话直达（12-10）：humanizeError 自带〔原话〕行（≤300 字），放宽截断防切掉
+      await ctx.reply(text(`柴郡这边卡住了一下喵：${String(msg).slice(0, 500)}`));
     } catch { /* 连回复都失败就算了 */ }
   }
 }
