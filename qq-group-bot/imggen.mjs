@@ -190,3 +190,142 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
   }
   throw new Error('生图接口返回里既没有 b64_json 也没有 url，可能改版了');
 }
+
+// ─────────── GIF 动图（2026-12-11 指挥官指示）───────────
+// 同一端点 /v1/images/generations，gpt-image-2.6-sunburst 用 output_format:'gif'
+// 出动图（OpenAI Images 2.6 官方口径）。参数：frame_count(2~64，默认 9)、
+// frame_duration_ms(20~2000，默认 200)。
+// ⚠️ 文档明示的坑：响应可能混带**静态分镜图**（即使 n:1，data 可能多条）；url
+// 后缀和 Content-Type 都可能标成 PNG、响应的 output_format 字段也不可信——
+// 必须**逐条按字节验真**（GIF 魔数 + 多帧），挑出真动图，不能信任何声明字段。
+
+/** 解析 GIF：返回 { frames, loop }；非 GIF（魔数不对/结构断）返回 null。
+ *  纯字节解析不依赖任何库：块类型 0x21 扩展 / 0x2C 图像描述符 / 0x3B 结束。 */
+export function parseGif(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 14) return null;
+  if (buf.subarray(0, 6).toString('ascii') !== 'GIF87a' && buf.subarray(0, 6).toString('ascii') !== 'GIF89a') return null;
+  let i = 13;
+  if (buf[10] & 0x80) i += 3 * (2 ** ((buf[10] & 7) + 1));   // 跳全局色表
+  let frames = 0, loop = false;
+  try {
+    while (i < buf.length - 1) {
+      const b = buf[i];
+      if (b === 0x3b) break;                                 // trailer
+      if (b === 0x21) {                                      // 扩展块
+        const label = buf[i + 1];
+        i += 2;
+        if (label === 0xff) {                                // 应用扩展（NETSCAPE 循环）
+          let blob = Buffer.alloc(0);
+          while (true) {
+            const n = buf[i]; i += 1;
+            if (n === 0) break;
+            blob = Buffer.concat([blob, buf.subarray(i, i + n)]); i += n;
+          }
+          if (blob.subarray(0, 11).toString('ascii') === 'NETSCAPE2.0' && blob.length >= 14) loop = true;
+        } else {                                             // 其余扩展按子块链跳过
+          while (true) {
+            const n = buf[i]; i += 1;
+            if (n === 0) break;
+            i += n;
+          }
+        }
+        continue;
+      }
+      if (b === 0x2c) {                                      // 图像描述符 = 一帧
+        frames += 1;
+        i += 9;
+        const packed = buf[i]; i += 1;                       // 先越过 packed 再跳局部色表
+        if (packed & 0x80) i += 3 * (2 ** ((packed & 7) + 1));  // 跳局部色表
+        i += 1;                                              // LZW 最小码长
+        while (true) {
+          const n = buf[i]; i += 1;
+          if (n === 0) break;
+          i += n;
+        }
+        continue;
+      }
+      return null;                                           // 未知块类型 = 结构坏了
+    }
+  } catch { return null; }
+  return frames ? { frames, loop } : null;
+}
+
+/** 画一张 GIF 动图，返回**验真过多帧**的 GIF Buffer。失败抛 Error（消息直接给群里看）。
+ *  重试梯队与文生图同款教义：429 按 Retry-After 等、404/5xx/网络抖动缓 3s 再来。
+ *  所有 data 条目按字节验真后挑多帧 GIF；一张动图都没有才认输（不拿静态分镜图冒充）。 */
+export async function generateGif(prompt, { frames = 9, frameMs = 200 } = {}) {
+  const p = String(prompt ?? '').trim();
+  if (!p) throw new Error('没给画面描述');
+  if (!(frames >= 2 && frames <= 64)) throw new Error('GIF 帧数要在 2~64 之间');
+  if (!(frameMs >= 20 && frameMs <= 2000)) throw new Error('GIF 每帧时长要在 20~2000ms 之间');
+  return generateGifInner(p, Math.round(frames), Math.round(frameMs), 0);
+}
+
+async function generateGifInner(prompt, frames, frameMs, attempt) {
+  if (attempt >= 4) throw new Error('生 GIF 被限流了（429 重试 3 次都不行），中转在限流高峰——过几分钟再试一次');
+  let r;
+  try {
+    r = await fetch(cfg.imggenUrl, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cfg.imggenKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: cfg.imggenModel,
+        prompt,
+        // size 用 auto（文档口径：固定 WxH 可能返回单帧文件，等于没动画）
+        size: 'auto',
+        quality: cfg.imggenQuality || undefined,
+        output_format: 'gif',
+        frame_count: frames,
+        frame_duration_ms: frameMs,
+        response_format: 'b64_json',   // 动图直接拿字节验真，不吃瞬态 url 那套
+        n: 1,
+      }),
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+  } catch (e) {
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('生 GIF 超时（超过 3 分钟）——多帧比静态图慢是正常的，过几分钟再试一次喵');
+    console.warn(`[bot] 生 GIF 接口网络抖动（${e.message}），3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
+    await new Promise((res) => setTimeout(res, 3000));
+    return generateGifInner(prompt, frames, frameMs, attempt + 1);
+  }
+
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) {
+    const kind = classifyUpstreamError(r.status, j.error ?? undefined);
+    const msg = String(j.error?.message ?? j.error ?? `HTTP ${r.status}`);
+    if (kind === 'moderation') throw new Error('⛔ 这张 GIF 被生图服务的安全审核拒绝了（它审核很严，正常内容也可能误拒）——画不了，换个描述试试吧');
+    if (kind === 'key') throw new Error('生 GIF API Key 无效（401）');
+    if (kind === 'quota') throw new Error('⛔ 生 GIF API 没钱了（额度用完）——等指挥官去控制台充值或调限额，别再试了');
+    if (kind === 'rate') {
+      const wait = Math.min(Number(r.headers.get('retry-after')) || 30, 90);
+      console.log(`[bot] 生 GIF 被限流（429），等 ${wait}s 重试（第 ${attempt + 1}/3 次重试）`);
+      await new Promise((res) => setTimeout(res, wait * 1000));
+      return generateGifInner(prompt, frames, frameMs, attempt + 1);
+    }
+    if (r.status === 404 || r.status >= 500) {
+      console.warn(`[bot] 生 GIF 接口 HTTP ${r.status} 瞬时抖动，3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
+      await new Promise((res) => setTimeout(res, 3000));
+      return generateGifInner(prompt, frames, frameMs, attempt + 1);
+    }
+    throw new Error(`生 GIF 失败（HTTP ${r.status}）：${msg.slice(0, 120)}`);
+  }
+
+  // 逐条验真：GIF 请求可能同时返回动图和静态分镜图，按字节挑多帧 GIF
+  const cands = Array.isArray(j.data) ? j.data : [];
+  let sawAnyData = false;
+  for (const d of cands) {
+    const buf = d?.b64_json ? Buffer.from(d.b64_json, 'base64') : null;
+    if (buf?.length) sawAnyData = true;
+    const info = parseGif(buf);
+    if (info && info.frames >= 2) {
+      console.log(`[bot] 生 GIF 验真通过：${info.frames} 帧、${buf.length} 字节、循环=${info.loop}`);
+      return buf;
+    }
+  }
+  if (!sawAnyData) throw new Error('生 GIF 接口返回里没有 b64_json 数据，可能改版了');
+  // 有返回但全是静态图/单帧——如实报告，不拿静态图冒充动图
+  throw new Error('这次生成出来的是静态图不是动图（没验出多帧 GIF）——换个描述强调「循环连续动画」再试一次吧喵');
+}

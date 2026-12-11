@@ -574,12 +574,17 @@ const TOOLS = [
         '改上一张图仅当上一轮真的画过图、且指挥官在描述对那张图的修改。' +
         'prompt 用英文写，详细描述画面主体、风格、构图、光线，例如 ' +
         '"a chubby gray cat in a royal navy uniform, cute cartoon style, warm lighting"。' +
+        '指挥官明确要求「动图/GIF/会动/循环动画」时传 animated:true 生成 GIF（GIF 要多等一会儿）。' +
         '生成要等几十秒，画完会自动发到群里，你只需在文字里简单说一句画了什么。' +
         '如果工具返回被审核拦截，如实告诉指挥官画不了，不要编造图片内容。',
       parameters: {
         type: 'object',
         properties: {
           prompt: { type: 'string', description: 'English. Detailed description of the image to generate' },
+          animated: {
+            type: 'boolean',
+            description: 'true = 生成 GIF 动图（指挥官明确要求动图/GIF/会动/循环动画时传）。prompt 里必须写出连续动作和循环方式，例如 "a cat wagging its tail, seamless looping animation, animated GIF"',
+          },
         },
         required: ['prompt'],
       },
@@ -761,7 +766,10 @@ function saveGeneratedImage(buf, tag) {
     mkdirSync(GEN_DIR, { recursive: true });   // recursive：已存在不抛
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
-    const name = `${tag}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.png`;
+    // 扩展名按字节认：GIF 魔数存 .gif（生 GIF 链路产物），其余仍 .png
+    const isGif = buf.length > 6 && /^GIF8[79]a/.test(buf.subarray(0, 6).toString('ascii'));
+    const ext = isGif ? 'gif' : 'png';
+    const name = `${tag}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.${ext}`;
     const fp = path.join(GEN_DIR, name);
     writeFileSync(fp, buf);
     registerSentImagePath(createHash('md5').update(buf).digest('hex'), fp);
@@ -820,10 +828,11 @@ async function sendMediaSeg(gid, seg, timeoutMs) {
 
 async function generateImageTool(args, gid) {
   if (!gid) return '这里不是群聊，没法发图。';
-  console.log(`[bot] 🎨 画画：${args.prompt}`);
+  const animated = args.animated === true;
+  console.log(`[bot] 🎨 画画${animated ? '（GIF 动图）' : ''}：${args.prompt}`);
   let buf;
   try {
-    buf = await imggen.generateImage(args.prompt);
+    buf = animated ? await imggen.generateGif(args.prompt) : await imggen.generateImage(args.prompt);
   } catch (e) {
     console.warn('[bot] 生图失败:', e.message);
     // 失败原因别指望模型转告（它有时就吞了）——脚本直接发出去，返回值只要它别重复
@@ -2277,10 +2286,15 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         // 硬报「没有可用图片」——引用文字即素材，走与画图路由同一条翻译+生图管道）
         draw: async ({ prompt: material }) => {
           console.log('[bot] 🎨 引用判意=文生图接管：' + String(material).slice(0, 40));
-          await ctx.reply(text('收到喵，按引用的内容画，要等十几秒到一分钟～'));
-          const p = await translateDrawPrompt('drawq-' + gid, material);
+          // GIF 意图与画图路由同口径：动图/GIF/动画/会动/循环 → 走多帧 GIF 管道
+          const wantGif = /动图|动画|GIF|gif|会动|循环|反复|repeating/i.test(String(material));
+          await ctx.reply(text(wantGif
+            ? '收到喵，按引用的内容画 GIF 动图，动图比静态图慢（可能要一两分钟）～'
+            : '收到喵，按引用的内容画，要等十几秒到一分钟～'));
+          let p = await translateDrawPrompt('drawq-' + gid, material);
           if (!p) throw new Error('这句没翻出画图 prompt（可能不像画图诉求），换个说法再试试喵');
-          const buf = await imggen.generateImage(p);
+          if (wantGif && !/animat|looping|GIF/i.test(p)) p += ', seamless looping animation, animated GIF with consecutive motion';
+          const buf = wantGif ? await imggen.generateGif(p) : await imggen.generateImage(p);
           // 先落盘再发送（12-05 教训同款）
           saveGeneratedImage(buf, 'draw');
           await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
@@ -2355,13 +2369,22 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         drawVeto = true;
         console.log(`[bot] 群 ${gid} 画图意图被翻译层否决 <- ${drawSubj.slice(0, 18)}`);
       } else {
-        console.log(`[bot] 🎨 ${isRedraw ? '改稿路由' : englishDirect ? '意图路由（英文直通）' : '意图路由'}接管：${drawSubj.slice(0, 30)}\n[bot]    prompt: ${prompt}`);
+        // GIF 动图意图（2026-12-11 指挥官指示）：「动图/GIF/动画/会动/循环」这类词
+        // 出现就走多帧 GIF 管道；prompt 若没写动画要求，补一句循环动画定向词
+        // （文档口径：prompt 必须明确描述 GIF、连续动作和循环，否则只回静态图）
+        const wantGif = /动图|动画|GIF|gif|会动|循环|反复|repeating/i.test(drawSubj);
+        if (wantGif && !/animat|looping|GIF/i.test(prompt)) {
+          prompt += ', seamless looping animation, animated GIF with consecutive motion';
+        }
+        console.log(`[bot] 🎨 ${isRedraw ? '改稿路由' : englishDirect ? '意图路由（英文直通）' : '意图路由'}接管${wantGif ? '（GIF 动图）' : ''}：${drawSubj.slice(0, 30)}\n[bot]    prompt: ${prompt}`);
         await ctx.reply(text(isRedraw
           ? `收到喵，按「${drawSubj.slice(0, 20)}」重新画，要等十几秒～`
-          : `正在给指挥官画「${drawSubj.slice(0, 30)}」喵，画画要等十几秒到一分钟，别急～`));
+          : wantGif
+            ? `正在给指挥官画「${drawSubj.slice(0, 30)}」的 GIF 动图喵，动图比静态图慢（可能要一两分钟），别急～`
+            : `正在给指挥官画「${drawSubj.slice(0, 30)}」喵，画画要等十几秒到一分钟，别急～`));
 
         // 路由本身有 drewImage 语义：走到这步就必然真生成真发送，不存在嘴遁环节
-        const buf = await imggen.generateImage(prompt);
+        const buf = wantGif ? await imggen.generateGif(prompt) : await imggen.generateImage(prompt);
         // 大图 highway 慢传，给到 120s（坑 35）；先落盘再发送（12-05 实锤同款教训）
         saveGeneratedImage(buf, 'draw');
         await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
