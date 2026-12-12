@@ -16,11 +16,12 @@ A Cheshire cat living in your QQ group. @-mention her to chat — she remembers 
 - 💌 **Private chat** — DM her directly and she answers with the full skill set; only whitelisted QQ accounts get replies (everyone else is silently ignored)
 - 📺 **Watch a Bilibili video for you** — paste a `b23.tv` link anywhere and she pulls the video's stream, actually watches it, and replies with a full Chinese summary (times, key points); you can ask about that video afterwards and she remembers it. There's also a command-line tool (`bilibili-summarize.mjs`) that uses the exact same engine
 - 🔎 **Search the web** when a question isn't something she'd know
+- ⚡ **Real-time search via Grok** — @ her with `#搜索 <topic>` and she queries web pages **and** X (Twitter) in parallel, merged into one answer with per-item source tags; `#搜推 <topic>` digs X only. Behind a panel switch with a daily cap — for "what just happened" questions, not knowledge-base ones
 - 🎙 **Speak** — short replies come out as synthesized voice with the text copy right after; the voice itself is described in one natural-language sentence ("girl's voice, a bit haughty, purrs when pleased") and you can rewrite it anytime. Say `语音：…` or `念出来…` and she reads something out loud specifically — no length cap on that
 - 🎵 **Sing** — ask with `唱歌 xxx`, she writes the lyrics and performs them; singing uses its own separate service, so talking and singing can sound differently
 - 🐾 **Random Cheshire meme** — `随机柴郡图` pulls a random meme from a GitHub-hosted collection, no repeats in a run
-- 🖼 **Draw** — `画一张××`; within 10 minutes, `改一下` or `性别错了` gets a revision of the same picture. Moderation blocks or quota exhaustion are reported honestly instead of silently failing
-- 🎨 **Edit a real picture (image-to-image)** — quote or attach a picture and say `改图：…` / `把图片中的人物换成××` / `再生成一个第三人称视角的`; the edit request goes straight to a real image-edit endpoint with the quoted image as reference, and **your words are passed to the model verbatim** — no translator rewriting them (character names, negative requirements and appearance stay exactly as you typed them). She replies "收到" right away, and every generated picture (drawn or edited) is archived to a local `generated/` folder so you don't have to dig it out of the chat
+- 🖼 **Draw** — `画一张××`; within 10 minutes, `改一下` or `性别错了` gets a revision of the same picture. Ask for 动图/GIF/动画 and she generates an **animated GIF** (loop, 2–64 frames, verified frame-by-frame — static fakes are rejected, honestly reported). Moderation blocks or quota exhaustion are reported honestly instead of silently failing, and every error reply quotes the upstream's original message
+- 🎨 **Edit a real picture (image-to-image)** — quote or attach a picture and say `改图：…` / `把图片中的人物换成××` / `再生成一个第三人称视角的`; the edit request goes straight to a real image-edit endpoint with the quoted image as reference, and **your words are passed to the model verbatim** — no translator rewriting them (character names, negative requirements and appearance stay exactly as you typed them). Quote-intent is judged by the model in three ways: edit the quoted image / use quoted *text* as the prompt for a fresh draw / just chat about it — quoting text and saying "画…" no longer hard-errors. She replies "收到" right away, and every generated picture (drawn or edited) is archived to a local `generated/` folder so you don't have to dig it out of the chat
 - 💍 **Daily wife / check-in** — `签到` / `今日老婆` / `今日老婆2` / `本命老婆 <名字>` (all need an @). A fully scripted ship-girl lottery (591 characters, cube bookkeeping per user) — zero LLM tokens, and it never touches the chat memory
 - 🎬 **Make short videos** (15 s cap) — text-to-video, or image-to-video by quoting a picture
 - 📡 **Beacon** — shout the trigger phrase and get an instant scripted reply: zero tokens, proof she's alive
@@ -34,7 +35,8 @@ A Cheshire cat living in your QQ group. @-mention her to chat — she remembers 
 - **Stack**: Bun + OneBot v11 (SnowLuma bridge) + any OpenAI-compatible LLM endpoint
 - **This repo contains no keys** — real keys live in gitignored runtime files (`secrets.json` for the LLM key + OneBot tokens; `mediaapi.json` / `llmstate.json` / `prompt.json` written by the panel); `config.mjs` ships placeholders only
 - Outbound requests on user-supplied URLs pass an **SSRF gate** (http/https only, loopback/private hosts rejected by literal check *and* DNS resolution, anti-rebinding); every external fetch has a hard timeout
-- Honest-error policy: audit blocks, rate limits, quota exhaustion and "couldn't reach the API" are reported as-is, never retried into silence
+- Honest-error policy: audit blocks, rate limits, quota exhaustion and "couldn't reach the API" are reported as-is, never retried into silence; every error reply ends with a 〔原话〕 line quoting the upstream's original message (truncated to 300 chars), so a flaky relay's excuses are visible in the group
+- **Group-identity hardening**: every message is stamped `(发言人：名片(QQ:号)【主人?】)` before it enters context — QQ number is the stable identity key, so members changing nicknames can't confuse her about who said what; the configured master QQ (default 2237423553) is honored by prompt-level rules *and* a mechanical gate that stops anyone else from being addressed as "主人"
 - Docs are in Chinese (docs/01–03 + 更新公告 with an English summary at top); code comments are Chinese too, but the code itself is straightforward to read
 
 ## Quick start
@@ -104,6 +106,7 @@ Also: `secrets.json` = LLM key + both OneBot tokens (hand-edit, restart); `promp
 | `imggenSize` / `imggenQuality` / `imggenAspectRatio` / `imggenResolution` | same | **Two parameter systems**: OpenAI gpt-image-family reads `imggenSize` + `imggenQuality`; xAI Grok family reads `imggenAspectRatio` + `imggenResolution` (and omitting quality = auto = lowest tier, so raise it before switching to Grok) |
 | `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json` (panel "生视频 API" card) | Async-task based; `vidgenMaxSeconds` is a hard cap (longer clips are discarded, not sent) |
 | `vidgenEnabled` | `switches.json` | Video master switch; off = @ requests get a polite "closed" reply |
+| `grokKey` | `mediaapi.json` | Grok search key (`#搜索`/`#搜推`); falls back to `imggenKey` if absent. Daily cap: `grokSearchDailyLimit` in `config.mjs` (default 30) |
 
 ### Persona / copy / misc
 
@@ -129,6 +132,9 @@ deeper troubleshooting in [docs/03-坑与排错.md](docs/03-坑与排错.md) (Ch
               ├ bot.mjs        main: message flow / tool loop / commands / media / context
               ├ bilibili.mjs   bilibili watcher (direct-stream + refuse-detection retry)
               ├ exa.mjs        Exa MCP client (search / fetch)
+              ├ grok.mjs       Grok real-time search (#搜索 web+X dual-route / #搜推)
+              ├ image-edit.mjs image-to-image editor (quote-intent judge + appearance gate)
+              ├ wife.mjs       daily-wife lottery (scripted, zero LLM tokens)
               ├ api-panel.mjs / panel-page.mjs   local API config panel (web)
               ├ probe-suite.mjs                  4-point probe (basic/thinking/tools/vision)
               ├ llm-state.mjs / botctl.mjs       sole state writer / bot process control
@@ -175,18 +181,24 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
   用中文给你讲清楚讲明白；看完还能接着追问内容。命令行工具 `bilibili-summarize.mjs`
   用的是同一套引擎
 - 🔎 **联网搜索**：群里聊到的她不知道的事，会自己上网查了再说
+- ⚡ **Grok 实时搜索**：@ 她 `#搜索 <内容>` 同时查**网页 + X 平台**双路合并
+  （每条带来源标记，一路挂了另一路还活着就带部分结果走）；`#搜推 <内容>` 纯 X
+  深挖。面板有总闸 + 日限额——专治「刚才发生的事」这类时效性问题
 - 🎙 **开口说话**：短回复先发**语音**再附文字版；声线就是一段自然语言
   （「少女音，傲娇一点，开心了会呼噜」这么写的），想换嗓子改那一句就行。
   说「语音：…」「念出来 xx」她会专门念给你听，长稿也不设字数上限
 - 🎵 **唱歌**：说「唱歌 xxx」，她现写歌词现唱；唱歌走独立通道，可以和说话用不同的服务商
 - 🐾 **随机柴郡图**：说「随机柴郡图」从表情包库里真随机抽一张，连抽不重样
 - 🖼 **画画**：说「画一张××」就画；10 分钟内说「改一下」「性别错了」她会带着原 prompt 重画。
-  审核拦截、限流这些都会如实说，不装死也不静默
+  要「动图/GIF/动画」直接出**循环 GIF**（2~64 帧、逐字节验真，静态图混进来会挑出去，
+  全静态就明说绝不冒充）。审核拦截、限流这些都会如实说，不装死也不静默，
+  报错还会附上服务商的**〔原话〕**，中转的推诿一眼看穿
 - 🎨 **图生图（真·改图）**：引用或附带一张图说「改图：…」「把图片中的人物换成××」
   「再生成一个第三人称视角的」——走真正的图片编辑接口，引用的图就是参考图，
   **你的原话逐字直达生图模型**（不经翻译改写：角色名、否定要求、外形描述都原样保留）。
-  她会先回「收到」再慢慢画；所有生成的图（画的+改的）都会自动存一份到本地
-  `generated/` 文件夹，不用再去聊天记录里翻
+  引用判意由模型分三类：改引用的图 / 引用**文字**当素材直接文生图 / 单纯聊天——
+  引用一句话说「画…」不再硬报「没有可用图片」。她会先回「收到」再慢慢画；
+  所有生成的图（画的+改的）都会自动存一份到本地 `generated/` 文件夹，不用再去聊天记录里翻
 - 💍 **今日老婆 / 签到**：`签到` / `今日老婆` / `今日老婆2` / `本命老婆 <名字>`（都需 @）。
   纯脚本的舰娘抽签（591 位池、按用户魔方记账），零 LLM 开销，与群聊记忆完全隔离
 - 🎬 **生成短视频**：15 秒内的小片段，文字生成、引用一张图也会图生视频
@@ -206,6 +218,9 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
               ├ bot.mjs        主程序：消息流 / 工具循环 / 指令 / 媒体 / 上下文
               ├ bilibili.mjs   B站看片引擎（直链直传 + 拒答重试）
               ├ exa.mjs        Exa MCP 客户端（搜索/抓取）
+              ├ grok.mjs       Grok 实时搜索（#搜索 网页+X 双路 / #搜推 纯X）
+              ├ image-edit.mjs 图生图编辑器（引用判意 + 外形硬闸）
+              ├ wife.mjs       今日老婆抽签（纯脚本，零 LLM 开销）
               ├ api-panel.mjs / panel-page.mjs   本地 API 配置面板（Web）
               ├ probe-suite.mjs                  四件套探测（基础/思考档/工具/视觉）
               ├ llm-state.mjs / botctl.mjs       llmstate+档案唯一写入口 / 机器人进程控制
@@ -286,6 +301,7 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
 | `imggenSize` / `imggenQuality` / `imggenAspectRatio` / `imggenResolution` | 同上 | **参数两套体系**：OpenAI gpt-image 系认 `imggenSize`+`imggenQuality`；Grok 系认 `imggenAspectRatio`+`imggenResolution`（且不传 quality=auto=最低档，切 Grok 前记得调） |
 | `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json`（面板「生视频 API」卡） | 异步任务制；`vidgenMaxSeconds` 是成片时长硬上限（超了不发） |
 | `vidgenEnabled` | `switches.json` | 生视频业务总闸，关了 @ 也直接回歇业 |
+| `grokKey` | `mediaapi.json` | Grok 搜索 Key（`#搜索`/`#搜推` 用，缺了回落 `imggenKey`）；日限额 `grokSearchDailyLimit` 在 `config.mjs`（默认 30） |
 
 ### 人设 / 文案 / 其他
 
