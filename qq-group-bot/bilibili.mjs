@@ -200,20 +200,36 @@ export async function summarizeVideo(input, question = '', onStep = () => {}) {
     const { url: directUrl, quality, sizeMB } = await fetchDirectUrl(bvid, pg.cid, (m) => onStep(m));
     onStep(`直链到手：${quality}P / ${sizeMB}MB（第 ${attempt} 次，签名链接现取现喂）`);
 
-    const j = await callLLM({
-      model: cfg.model,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            // 与 bot.mjs 视频同款参数：URL 直传 + MiMo 精细度
-            { type: 'video_url', video_url: { url: directUrl }, fps: 2, media_resolution: 'default' },
-          ],
-        },
-      ],
-      thinking: cfg.thinking, // MiMo「自动」档，实测 200 接受
-    });
+    let j;
+    try {
+      j = await callLLM({
+        model: cfg.model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              // 与 bot.mjs 视频同款参数：URL 直传 + MiMo 精细度
+              { type: 'video_url', video_url: { url: directUrl }, fps: 2, media_resolution: 'default' },
+            ],
+          },
+        ],
+        thinking: cfg.thinking, // MiMo「自动」档，实测 200 接受
+      });
+    } catch (e) {
+      // 大片直传被上游拒是定局（12-06 实锤 4 连 500 / 12-12 实锤 111.7MB
+      // HTTP 400「Param Incorrect」；小片 4.6MB 直传没事）。压缩到 30MB
+      // base64 的路线（12-12 试过：208kbps 重编码）画质糊穿，fps=2 采样下
+      // 细节根本认不出来——指挥官裁决：不压了，太大就明说看不了（12-12）。
+      // 状态码从报错话里抠（HTTP xxx / 200 裹 {"error":{"code":"500"}} 两形态），
+      // 抠得到且片大（>30MB）就报人话；其余照旧抛。
+      const sm = /HTTP (\d{3})/.exec(e.message) ?? /"code":"(\d{3})"/.exec(e.message);
+      const status = sm ? Number(sm[1]) : 0;
+      if (status && Number(sizeMB) > 30) {
+        throw new Error(`这条视频太大（${sizeMB}MB，模型直传看不了这么大部头的），换条短点的视频喵`);
+      }
+      throw e;
+    }
 
     const content = j.choices?.[0]?.message?.content;
     if (!content) {
