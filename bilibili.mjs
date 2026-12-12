@@ -24,12 +24,12 @@ const UA_API = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
 // MiMo URL 直传官方上限 300MB，留点余量防签名参数差异
 const MAX_VIDEO_BYTES = 290 * 1024 * 1024;
 
-/** 从一段文本里抠出B站视频入口：BV 号优先，其次 b23.tv 短链。没有返回 null */
+/** 从一段文本里抠出B站视频入口：BV 号优先，其次官方短链（b23.tv / bili2233.cn）。没有返回 null */
 export function extractBvLink(text) {
   const s = String(text ?? '');
   const bv = s.match(/BV[0-9A-Za-z]{10}/);
   if (bv) return bv[0];
-  const short = s.match(/https?:\/\/b23\.tv\/[0-9A-Za-z]+/i);
+  const short = s.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z]+/i);
   return short ? short[0] : null;
 }
 

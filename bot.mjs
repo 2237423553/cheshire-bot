@@ -1471,6 +1471,7 @@ function extractUserText(event) {
  * extractUserText 只收 text 段 → 帖卡片整条静默吞、路由 zero 命中）。
  * 卡片的 prompt/正文里带「…-哔哩哔哩】 https://b23.tv/xxxx」——只认 B 站指纹，
  * 网易云/B站外站的 json 卡不误触发。文本段里的链接仍由 extractBvLink 负责。
+ * （12-12 补：bili2233.cn 也是官方短链域——QQ 复制分享改成它了，b23.tv 不够用）
  */
 function extractBvFromCard(event) {
   const raw = segments(event)
@@ -1478,7 +1479,7 @@ function extractBvFromCard(event) {
     .map((s) => String(s.data?.data ?? s.data?.json ?? s.data?.content ?? ''))
     .join('\n');
   if (!raw) return null;
-  const m = raw.match(/https?:\/\/b23\.tv\/[0-9A-Za-z]+/i) ?? raw.match(/BV[0-9A-Za-z]{10}/);
+  const m = raw.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z]+/i) ?? raw.match(/BV[0-9A-Za-z]{10}/);
   return m ? m[0] : null;
 }
 
