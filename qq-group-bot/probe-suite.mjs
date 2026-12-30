@@ -74,8 +74,11 @@ async function probeBasic(chatUrl, key, model, extra) {
     }, extra, { session: SESSION, timeoutMs: T_BASIC });
   } catch (e) { return mkItem(e.kind ?? 'http', e.message, { ok: false }); }
   if (!r.ok) return mkItem('http', `HTTP ${r.status} ${r.txt.slice(0, 100)}`, { ok: false });
-  if (r.json?.error) return mkItem('error-field', classifyUpstreamError(r.status, r.json.error) === 'other'
-    ? JSON.stringify(r.json.error).slice(0, 140) : `HTTP ${r.status}`, { ok: false });
+  if (r.json?.error) {
+    const kind = classifyUpstreamError(r.status, r.json.error);
+    const detail = String(r.json.error?.message ?? JSON.stringify(r.json.error)).slice(0, 140);
+    return mkItem('error-field', `[${kind}] HTTP ${r.status} ${detail}`, { ok: false });
+  }
   const msg = r.json?.choices?.[0]?.message;
   const out = msgText(msg);
   if (!msg || !out) return mkItem('shape', '响应结构不对/内容为空', { ok: false, latencyMs: r.latencyMs });
@@ -98,6 +101,7 @@ async function probeThinking(chatUrl, key, model, extra) {
       }, extra, { session: SESSION, timeoutMs: t === 'enabled' ? T_THINK : T_BASIC });
     } catch (e) {
       tiers[t] = { accepted: false, kind: e.kind ?? 'timeout', detail: e.message.slice(0, 80) };
+      errors.push(`thinking:${t}`);
       continue;
     }
     const errTxt = JSON.stringify(r.json?.error ?? '');
@@ -217,16 +221,17 @@ export async function runProbeSuite(chatUrl, key, model, extraHeaders = {}) {
     else errors.push(`${name}（${it.kind}）：${it.detail}`);
   };
   mark('工具调用', tools, tools.kind === 'no-trigger');
-  mark('视觉', vision, vision.kind === 'ok-loose');
-  for (const [k, err] of Object.entries(thinking.errors ?? [])) {
-    // thinking 个别档被拒已在 recommended 里消化，仅 HTTP 类硬错误才算错误
-    const tier = thinking.tiers[k.split(':')[1]];
-    if (tier && tier.kind !== 'param-rejected') errors.push(`thinking ${k.split(':')[1]}：${tier.detail}`);
+  mark('视觉', vision, vision.kindExtra === 'ok-loose');
+  for (const k of thinking.errors ?? []) {
+    // thinking 个别档被拒已在 recommended 里消化，仅 HTTP/超时等硬错误才算错误
+    const tierName = String(k).split(':')[1];
+    const tier = thinking.tiers?.[tierName];
+    if (tier && tier.kind !== 'param-rejected') errors.push(`thinking ${tierName}：${tier.detail}`);
   }
   if (!basic.ok) errors.push(`基础生成（${basic.kind}）：${basic.detail}`);
   else if (basic.kind !== 'ok') mark('基础生成', basic, false);
 
-  const hardFail = !basic.ok || tools.ok !== true || vision.ok !== true;
+  const hardFail = !basic.ok || thinking.ok !== true || tools.ok !== true || vision.ok !== true || errors.length > 0;
   return {
     url: chatUrl, model, durationMs: Date.now() - t0,
     items, allOk: hardFail ? false : true,

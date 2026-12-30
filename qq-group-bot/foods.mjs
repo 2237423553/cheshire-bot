@@ -48,6 +48,7 @@ export function pickThree(exclude = []) {
   const draw = (cn, west) => {
     const pool = [...cn, ...west];
     const name = pickOne(pool, ex);
+    ex.add(name);
     return { name, west: west.includes(name) };
   };
 
@@ -57,7 +58,7 @@ export function pickThree(exclude = []) {
     dinner: draw(DINNER_CN, DINNER_W),
   };
 
-  // 三道全中式 -> 随机挑一餐换成西式，保证中西搭配
+  // 三道全中式 -> 随机挑一餐换成西式，保证中西搭配（避开其余两餐防重名）
   if (!meals.breakfast.west && !meals.lunch.west && !meals.dinner.west) {
     const key = ['breakfast', 'lunch', 'dinner'][Math.floor(Math.random() * 3)];
     const westPool = { breakfast: BREAKFAST_W, lunch: LUNCH_W, dinner: DINNER_W }[key];

@@ -244,6 +244,9 @@ function setFate(uid, nickname, arg) {
   }
   const list = characters();
   const q = normalizeName(input);
+  if (!q) {
+    return [{ type: 'text', text: `没在舰娘库里找到「${input}」喵，换个名字试试吧` }];
+  }
 
   // ① 精确命中中/日/英任一名字 —— 用户照着数据里的全名抄时直接认
   let index = list.findIndex((c) =>
@@ -284,7 +287,7 @@ function setFate(uid, nickname, arg) {
       if ([...targets].some((n) => n.includes(q))) hits.push(i);
     }
     let pick = hits.filter((i) => !chibi(list[i]));
-    if (pick.length && !wantMu && list.some((c) => !isMu(c) && !chibi(c))) {
+    if (pick.length && !wantMu && pick.some((i) => !isMu(list[i]))) {
       pick = pick.filter((i) => !isMu(list[i]));   // 有本体在场，μ兵装变体不顶替
     }
     if (!pick.length) pick = hits;

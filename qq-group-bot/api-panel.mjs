@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { cfg, MEDIA_OVERRIDE_KEYS } from './config.mjs';
-import { normalizeChatUrl, modelsUrlOf, mediaModelsUrlOf, fetchModels, probeModel, maskKey, assertSafeUrl } from './providers.mjs';
+import { normalizeChatUrl, modelsUrlOf, mediaModelsUrlOf, fetchModels, probeModel, maskKey, assertSafeUrl, parseHeaders } from './providers.mjs';
 import { loadState, saveState, listProfiles, upsertProfile, deleteProfile, applyProfile, writeJsonAtomic, readJson } from './llm-state.mjs';
 import { restartBot, isBotRunning } from './botctl.mjs';
 import { runProbeSuite } from './probe-suite.mjs';
@@ -27,11 +27,31 @@ const MEDIA_PATH = path.join(__dir, 'mediaapi.json');
 // 键清单唯一来源（10-30 评审：手抄清单已漂移——面板漏 tts 开关和 TTS 三键）
 const SWITCH_KEYS = SWITCHES.map((s) => s.key);
 const MEDIA_KEYS = MEDIA_OVERRIDE_KEYS;
-const MEDIA_URL_KEYS = ['imggenUrl', 'vidgenUrl', 'ttsUrl', 'ttsSingUrl'];   // 落盘前必须过 SSRF 闸的键
+const MEDIA_URL_KEYS = ['imggenUrl', 'imggenEditUrl', 'vidgenUrl', 'ttsUrl', 'ttsSingUrl', 'exaMcpUrl'];   // 落盘前必须过 SSRF 闸的键
 const PROMPT_PATH = path.join(__dir, 'prompt.json');
 const PROMPT_LIMIT = 8000;   // 提示词最长字符（防手滑把 10 万字灌进每条消息）
 const OPEN_BROWSER = process.argv.includes('--open');
 const PORTS = [5098, 5097, 5096, 5095, 5094, 5093, 5092, 5091, 5090];
+const BASE_CFG_SNAPSHOT = { ...cfg };   // 启动基准，用于清除覆盖项时回落
+
+/** 从磁盘重新同步 llmstate / mediaapi / prompt 到内存 cfg（解决写盘后面板读旧值/覆写回旧 Key 的陈旧状态问题） */
+function syncCfg() {
+  const st = loadState();
+  for (const k of ['llmUrl', 'llmKey', 'model', 'thinking', 'modelList', 'llmHeaders', 'masterUids']) {
+    if (st && st[k] !== undefined && st[k] !== null && st[k] !== '') cfg[k] = st[k];
+    else cfg[k] = BASE_CFG_SNAPSHOT[k];
+  }
+  const med = readJson(MEDIA_PATH);
+  for (const k of MEDIA_OVERRIDE_KEYS) {
+    if (med && med[k] !== undefined && med[k] !== null && med[k] !== '') cfg[k] = med[k];
+    else cfg[k] = BASE_CFG_SNAPSHOT[k];
+  }
+  const prm = readJson(PROMPT_PATH);
+  for (const k of ['systemPrompt', 'eatPrompt']) {
+    if (prm && typeof prm[k] === 'string' && prm[k].trim() !== '') cfg[k] = prm[k];
+    else cfg[k] = BASE_CFG_SNAPSHOT[k];
+  }
+}
 
 const thinkingLabel = (t) =>
   !t ? 'config.mjs 默认'
@@ -39,9 +59,11 @@ const thinkingLabel = (t) =>
   : t.type ? `${t.type}（模型${t.type === 'auto' ? '自己决定' : t.type === 'enabled' ? '强制思考' : '不思考'}）`
   : JSON.stringify(t);
 
-/** 报错落日志前把钥匙抹掉 */
+/** 报错落日志前把钥匙抹掉（覆盖含连字符的 sk-proj-... / sk-or-v1-...） */
 function sanitizeErr(e) {
-  return String(e?.stack ?? e).replace(/Bearer\s+\S+/gi, 'Bearer ***').replace(/(sk-|oc_sk_)\w+/gi, '$1***');
+  return String(e?.stack ?? e)
+    .replace(/Bearer\s+\S+/gi, 'Bearer ***')
+    .replace(/(sk-|oc_sk_)[A-Za-z0-9._-]+/gi, '$1***');
 }
 
 function json(data, status = 200) {
@@ -49,13 +71,14 @@ function json(data, status = 200) {
 }
 function fail(e, status = 400) {
   console.error('[panel]', sanitizeErr(e));
-  return json({ error: String(e?.message ?? e).slice(0, 300) }, status);
+  return json({ error: sanitizeErr(e?.message ?? e).slice(0, 300) }, status);
 }
 function needToken(req) {
-  // 常数时间比较（10-30 评审：普通 !== 理论上可被同机侧信道测长度；本地面板
-  // 威胁模型下属于余量加固）。timingSafeEqual 要求等长，长度不等直接判不匹配。
+  // 常数时间比较：按 UTF-8 字节长度比对，避免非 ASCII 等字符长度触发 timingSafeEqual RangeError
   const given = req.headers.get('x-panel-token') ?? '';
-  const ok = given.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(TOKEN));
+  const givenBuf = Buffer.from(given, 'utf8');
+  const tokenBuf = Buffer.from(TOKEN, 'utf8');
+  const ok = givenBuf.length === tokenBuf.length && crypto.timingSafeEqual(givenBuf, tokenBuf);
   if (!ok) throw Object.assign(new Error('面板令牌不对'), { status: 403 });
   const origin = req.headers.get('origin');
   // 127.0.0.1 和 localhost 都认（10-24 评审：只认 127.0.0.1 前缀时用 localhost 打开面板会全程 403）；
@@ -70,6 +93,7 @@ async function bodyJson(req) {
 
 // ── 业务攒数 ──
 function stateInfo() {
+  syncCfg();
   const st = loadState();
   return {
     llmUrl: cfg.llmUrl, model: cfg.model, thinking: cfg.thinking, thinkingLabel: thinkingLabel(cfg.thinking),
@@ -81,11 +105,14 @@ function stateInfo() {
   };
 }
 
-/** 解析面板传来的探测/保存参数：url 补全、key 空沿用当前、headers 对象直通 */
+/** 解析面板传来的探测/保存参数：url 补全、key 空沿用当前、headers 未传(null/undefined)沿用当前 */
 function resolveForm({ url, key, headers }) {
+  syncCfg();
   const chatUrl = normalizeChatUrl(url || cfg.llmUrl);   // 空串/null = 沿用当前端点；映射表在服务端一处生效
   const useKey = key || cfg.llmKey;                      // 空串 = 沿用当前 Key
-  const hdrs = headers && typeof headers === 'object' ? headers : {};
+  const hdrs = headers === undefined || headers === null
+    ? { ...(cfg.llmHeaders ?? {}) }
+    : (typeof headers === 'object' ? headers : parseHeaders(headers));
   return { chatUrl, useKey, hdrs };
 }
 
@@ -154,11 +181,12 @@ async function route(req, port) {
     if (b.name) {
       // 快速验证一把再入档案（学报过头的 key 只存验证能跑的组合）
       await probeModel(chatUrl, useKey, model, hdrs);
-      const p = upsertProfile({ name: b.name, llmUrl: chatUrl, llmKey: useKey, model, thinking, llmHeaders: hdrs });
+      const p = upsertProfile({ name: b.name, llmUrl: chatUrl, llmKey: useKey, model, thinking, llmHeaders: hdrs, modelList: b.modelList, probe: b.probe });
       modelName = p.name;
     }
     if (b.switch !== false) {
       saveState({ llmUrl: chatUrl, llmKey: useKey, model, thinking, modelList: b.modelList ?? cfg.modelList, llmHeaders: hdrs });
+      syncCfg();
     }
     return json({ ok: true, model, thinking, profileName: modelName });
   }
@@ -187,6 +215,7 @@ async function route(req, port) {
       await probeModel(p2.llmUrl, p2.llmKey, p2.model, p2.llmHeaders ?? {});   // 启用前快验一把
     }
     applyProfile(b.id);
+    syncCfg();
     return json({ ok: true });
   }
 
@@ -211,16 +240,29 @@ async function route(req, port) {
     return json({ ok: true, switches: merged });
   }
 
-  // ── 生图/生视频 API（mediaapi.json；config.mjs 启动时合并，改完要重启 bot）──
+  // ── 生图/生视频/语音/搜索 API（mediaapi.json；config.mjs 启动时合并，改完要重启 bot）──
   if (path === '/api/media' && req.method === 'GET') {
+    syncCfg();
+    const hdrObj = cfg.imggenHeaders && typeof cfg.imggenHeaders === 'object' ? cfg.imggenHeaders : {};
+    const exaRaw = String(cfg.exaMcpUrl ?? '');
+    const exaMasked = exaRaw.replace(/(exaApiKey=)[^&]+/i, '$1***');
+    const grokRaw = String(cfg.grokKey ?? '');
+    const hasGrokKey = Boolean(grokRaw && !grokRaw.includes('在这里填'));
     return json({
-      imggen: { url: cfg.imggenUrl, keyMasked: maskKey(cfg.imggenKey), hasKey: Boolean(cfg.imggenKey), model: cfg.imggenModel, size: cfg.imggenSize,
-                aspectRatio: cfg.imggenAspectRatio, resolution: cfg.imggenResolution, quality: cfg.imggenQuality },
-      vidgen: { url: cfg.vidgenUrl, keyMasked: maskKey(cfg.vidgenKey), hasKey: Boolean(cfg.vidgenKey), model: cfg.vidgenModel, maxSeconds: cfg.vidgenMaxSeconds },
-      tts: { url: cfg.ttsUrl, keyMasked: maskKey(cfg.ttsKey), hasKey: Boolean(cfg.ttsKey), model: cfg.ttsModel,
-             voice: cfg.ttsVoice, voiceDesign: cfg.ttsVoiceDesign, autoChars: cfg.ttsAutoVoiceChars,
-             singUrl: cfg.ttsSingUrl, singKeyMasked: maskKey(cfg.ttsSingKey), hasSingKey: Boolean(cfg.ttsSingKey),
+      imggen: { url: cfg.imggenUrl, editUrl: cfg.imggenEditUrl, editProtocol: cfg.imggenEditProtocol,
+                keyMasked: maskKey(cfg.imggenKey), hasKey: Boolean(cfg.imggenKey && !String(cfg.imggenKey).includes('在这里填')),
+                model: cfg.imggenModel, size: cfg.imggenSize,
+                aspectRatio: cfg.imggenAspectRatio, resolution: cfg.imggenResolution, quality: cfg.imggenQuality,
+                complexity: cfg.imggenComplexity || '', moderation: cfg.imggenModeration || '',
+                headerKeys: Object.keys(hdrObj) },
+      vidgen: { url: cfg.vidgenUrl, keyMasked: maskKey(cfg.vidgenKey), hasKey: Boolean(cfg.vidgenKey && !String(cfg.vidgenKey).includes('在这里填')),
+                model: cfg.vidgenModel, maxSeconds: cfg.vidgenMaxSeconds },
+      tts: { url: cfg.ttsUrl, keyMasked: maskKey(cfg.ttsKey), hasKey: Boolean(cfg.ttsKey && !String(cfg.ttsKey).includes('在这里填')),
+             model: cfg.ttsModel, voice: cfg.ttsVoice, voiceDesign: cfg.ttsVoiceDesign, autoChars: cfg.ttsAutoVoiceChars,
+             singUrl: cfg.ttsSingUrl, singKeyMasked: maskKey(cfg.ttsSingKey), hasSingKey: Boolean(cfg.ttsSingKey && !String(cfg.ttsSingKey).includes('在这里填')),
              singModel: cfg.ttsSingModel, singVoice: cfg.ttsSingVoice },
+      search: { exaMcpUrlMasked: exaMasked, hasExaKey: /exaApiKey=/i.test(exaRaw),
+                hasGrokKey, grokKeyMasked: hasGrokKey ? maskKey(grokRaw) : '未设置' },
       note: 'Key 打码；改完重启 bot 生效',
     });
   }
@@ -228,9 +270,19 @@ async function route(req, port) {
     const b = await bodyJson(req);
     const cur = readJson(MEDIA_PATH) ?? {};
     const merged = { ...cur };
-    // key 空串 = 沿用现有；显式给了才覆盖
+    // key 空串 = 沿用现有；imggenHeaders 保持对象结构不强转字符串；显式传 null 删除可清字段
     for (const k of MEDIA_KEYS) {
       if (!(k in b)) continue;
+      if (b[k] === null) { delete merged[k]; continue; }
+      if (k === 'imggenHeaders') {
+        if (typeof b[k] === 'object' && !Array.isArray(b[k])) {
+          if (Object.keys(b[k]).length) merged[k] = b[k];
+        } else {
+          const s = String(b[k] ?? '').trim();
+          if (s) merged[k] = parseHeaders(s);
+        }
+        continue;
+      }
       const v = k === 'vidgenMaxSeconds' ? Math.max(1, Number(b[k]) || 15)
         : k === 'ttsAutoVoiceChars' ? Math.max(1, Number(b[k]) || 50)   // 数字键防字符串落盘（缺省跟 config=50）
         : String(b[k] ?? '').trim();
@@ -243,20 +295,24 @@ async function route(req, port) {
       if (v) await assertSafeUrl(v, LOCAL_URL_HOSTS);
     }
     writeJsonAtomic(MEDIA_PATH, merged);
+    syncCfg();
     console.log('[panel] 生图/生视频 API 配置已保存（重启 bot 生效）');
     return json({ ok: true, note: '重启 bot 后生效' });
   }
   // 生图/生视频卡的「拉模型列表」：端点掐掉 generations 接 /models；key 空串 = 沿用当前
   if (path === '/api/media-models' && req.method === 'POST') {
+    syncCfg();
     const b = await bodyJson(req);
     const side = b.side === 'vidgen' ? 'vidgen' : 'imggen';
     const url = String(b.url ?? '').trim() || (side === 'imggen' ? cfg.imggenUrl : cfg.vidgenUrl);
     const key = String(b.key ?? '') || (side === 'imggen' ? cfg.imggenKey : cfg.vidgenKey);
+    const extra = side === 'imggen' && cfg.imggenHeaders && typeof cfg.imggenHeaders === 'object' ? cfg.imggenHeaders : undefined;
     await assertSafeUrl(mediaModelsUrlOf(url), LOCAL_URL_HOSTS);   // SSRF 闸：校验的是真要请求的 /models 地址
-    const models = await fetchModels(url, key, undefined, mediaModelsUrlOf(url));
+    const models = await fetchModels(url, key, extra, mediaModelsUrlOf(url));
     return json({ ok: true, models });
   }
   if (path === '/api/imggen-test' && req.method === 'POST') {
+    syncCfg();
     // 真花一张图的钱实测（最小 prompt，生成结果不进群、直接丢弃）
     const buf = await imggen.generateImage('a simple red circle on a white background');
     return json({ ok: true, bytes: buf.length });
@@ -264,6 +320,7 @@ async function route(req, port) {
 
   // ── 自定义提示词（prompt.json；config.mjs 启动时合并，改完重启 bot 生效）──
   if (path === '/api/prompt' && req.method === 'GET') {
+    syncCfg();
     const saved = readJson(PROMPT_PATH) ?? {};
     return json({
       systemPrompt: cfg.systemPrompt, eatPrompt: cfg.eatPrompt,
@@ -283,6 +340,7 @@ async function route(req, port) {
       merged[k] = v;
     }
     writeJsonAtomic(PROMPT_PATH, merged);
+    syncCfg();
     console.log('[panel] 自定义提示词已保存（重启 bot 生效）');
     return json({ ok: true, note: '重启 bot 后生效', reset: Object.keys(merged).filter((k) => !merged[k]) });
   }

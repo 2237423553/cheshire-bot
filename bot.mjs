@@ -6,7 +6,9 @@
 //  所以被 @ 时若本条没有媒体，就回溯群历史，把最近的媒体一并喂给模型。
 // ═══════════════════════════════════════════════════════════
 import { readFile } from 'node:fs/promises';
-import { readFileSync, statSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, mkdirSync, writeFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -19,6 +21,7 @@ import * as exa from './exa.mjs';
 import * as wt from './wt.mjs';
 import * as imggen from './imggen.mjs';
 import { ImageEditRouter } from './image-edit.mjs';
+import { classifyMediaIntent } from './media-intent.mjs';
 const imageEdits = new ImageEditRouter();
 import * as vidgen from './vidgen.mjs';
 import * as tts from './tts.mjs';
@@ -43,6 +46,7 @@ const MAX_IMAGES = 3;
 const MAX_MEDIA_BYTES = cfg.maxMediaBytes;   // 见 config.mjs（15MB 会挡掉手机拍的视频）
 const VIDEO_OK = ['mp4', 'wmv', 'mov', 'avi'];   // API 只收这四种
 const LOOKBACK_COUNT = 30;                       // 回溯拉多少条群消息
+const VOICE_CHUNK_CHARS = 220;                   // 显式朗读按语音单条长度切段
 
 // ─────────── 会话状态 ───────────
 const history = new Map();
@@ -145,19 +149,25 @@ function historyForApi(sessionId) {
   // 窗口内也要有总量预算：从新到旧累计 base64 字节，超预算的旧图整条降级为纯文字。
   // 群聊高峰一张带三张图的 @ 很多，不设上限单请求能背几十 MB。
   let budget = cfg.mediaWindowTotalBytes;
-  return arr.map((e, i) => {
-    if (i < keepFrom) return { role: e.role, content: e.text };
+  for (let i = arr.length - 1; i >= keepFrom; i--) {
+    const e = arr[i];
     if (Array.isArray(e.content)) {
       let bytes = 0;
       for (const p of e.content) {
         const u = p?.image_url?.url ?? '';
         if (u.startsWith('data:')) bytes += Math.floor((u.length * 3) / 4);
       }
-      if (bytes > budget) { e.content = e.text; return { role: e.role, content: e.text }; }
-      budget -= bytes;
+      if (bytes > budget) {
+        e.content = e.text;
+      } else {
+        budget -= bytes;
+      }
     }
-    return { role: e.role, content: e.content };
-  });
+  }
+  return arr.map((e, i) => ({
+    role: e.role,
+    content: i < keepFrom ? e.text : e.content,
+  }));
 }
 
 // ─────────── 媒体工具 ───────────
@@ -290,7 +300,8 @@ async function toDataUrl(seg, fallbackMime) {
         return { dataUrl: null, reason: '图片服务器暂时连不上（网络抖动，重试 3 次都没救回来），等几秒再引用一次' };
       }
     } else {
-      buf = await readFile(src2.replace(/^file:\/\//i, ''));
+      const localPath = /^file:\/\//i.test(src2) ? fileURLToPath(src2) : src2;
+      buf = await readFile(localPath);
     }
     if (!buf?.length) {
       console.warn(`[bot] 媒体加载失败：下载到 0 字节，src=${String(src2).slice(0, 60)}`);
@@ -443,24 +454,26 @@ async function getMsgResolvingUrls(messageId, tries = 3) {
   return msg;
 }
 
-async function expandReplySegs(segs) {
+async function loadQuotedMessage(messageId) {
+  const msg = await getMsgResolvingUrls(messageId);
+  if (!Array.isArray(msg?.message)) throw new Error('引用消息读取失败，请重新引用');
+  if (!msg.message.some(segment => segment.type === 'forward')) return msg;
+  const forwarded = await http.raw('get_forward_msg', { message_id: messageId });
+  if (!Array.isArray(forwarded?.messages)) throw new Error('引用的合并转发读取失败');
+  return { ...msg, message: forwarded.messages.flatMap(node => Array.isArray(node.content) ? node.content : []) };
+}
+
+async function expandReplySegs(segs, loadReply = loadQuotedMessage) {
   const replies = segs.filter((s) => s.type === 'reply' && s.data?.id);
   // 10-30 评审：每条引用拉一次消息是独立网络请求，并行拿 + 保序合并
   const loaded = await Promise.all(replies.map(async (s) => {
     try {
-      const msg = await getMsgResolvingUrls(s.data.id);
-      let inner = Array.isArray(msg?.message) ? msg.message : [];
-
-      // 合并转发：取最后 3 个节点的内容（最新的在后面）
-      if (inner.some((x) => x.type === 'forward')) {
-        const f = await http.raw('get_forward_msg', { message_id: s.data.id });
-        const nodes = Array.isArray(f?.messages) ? f.messages : [];
-        inner = nodes.slice(-3).flatMap((n) => (Array.isArray(n.content) ? n.content : []));
-      }
+      const msg = await loadReply(s.data.id);
+      const inner = msg.message;
 
       const quotedSender = msg?.sender?.card || msg?.sender?.nickname || '别人';
       return [
-        { type: 'text', text: `[引用 ${quotedSender} 的消息]` },
+        { type: 'text', data: { text: `[引用 ${quotedSender} 的消息]` } },
         ...inner.filter((x) => ['image', 'video', 'text'].includes(x.type)),
       ];
     } catch (e) {
@@ -471,7 +484,7 @@ async function expandReplySegs(segs) {
   return loaded.flat();
 }
 
-async function buildContent(event) {
+async function buildContent(event, loadReply = loadQuotedMessage) {
   const segs = segments(event);
   const txt = segs
     .filter((s) => s.type === 'text')
@@ -484,17 +497,16 @@ async function buildContent(event) {
   let fromHistory = false;
 
   // 引用回复：把被引用消息里的图/文拉进来（引用也算「看得见」，有它就不再回溯）
-  const quoted = await expandReplySegs(segs);
+  const quoted = await expandReplySegs(segs, loadReply);
   mediaSegs.push(...quoted.filter((s) => ['image', 'video'].includes(s.type)));
   const quotedText = quoted
     .filter((s) => s.type === 'text')
     .map((s) => (s.data?.text ?? '').trim())
     .filter(Boolean)
-    .join(' ')
-    .slice(0, 300);   // 引用的长文别全塞，截断防撑
+    .join('\n');
 
-  // 本条消息没有媒体（含引用里也没有）-> 回溯（QQ 常把媒体和@拆成两条）
-  if (!mediaSegs.length) {
+  // 本条消息没有媒体（含引用里也没有）-> 回溯（QQ 常把媒体和@拆成两条；仅群聊有 group_id）
+  if (!mediaSegs.length && event.group_id) {
     const recent = await fetchRecentMedia(event.group_id, event.user_id);
     if (recent.length) {
       mediaSegs = recent;
@@ -717,25 +729,6 @@ async function runTool(name, args, gid) {
   return '未知工具：' + name;
 }
 
-/** 画图工具的脚本硬闸（2026-11-13 群内实锤：装备问句「有没有60kg左右的弓」被模型
- *  扯进上文女仆画图语境开了画——工具描述是软约束拦不住）。正则意图路由那条路本来
- *  就要求显式「画/生成」措辞，不经过此闸；本闸只管 LLM 自主调工具的路径：
- *  用户这句是疑问/咨询形（有没有/是不是/多少/为什么/问号…），且本句没有画图词、
- *  也没有改稿动词时 → 拒绝执行，把话术喂回模型让它文字作答。 */
-function drawToolVeto(userText) {
-  const t = typeof userText === 'string' ? userText : contentToText(userText);
-  const ts = t.trim();
-  const isQuestion = /[?？]|有没有|是不是|多少|为什么|什么是|什么意思|哪有|属于不/.test(t)
-    || /[吗呢吧][\s\S]{0,2}$/.test(ts);
-  if (!isQuestion) return null;
-  // 本句明说要图/改图 → 放行（「有没有空？画一张」「能不能把背景改白」）
-  if (/画|图|照片|生成|来一|头像|壁纸|表情包/.test(t)) return null;
-  if (/改成|换成|加上|去掉|改一下|重新|重画|再来/.test(t)) return null;
-  console.log(`[bot] 🚫 画图工具被闸拒绝（提问非画图）<- ${ts.slice(0, 30)}`);
-  return '不执行画图：指挥官这句话是提问/咨询（问某样东西有没有/是多少/是什么），不是在要图。' +
-    '直接用文字回答这个问题，这一轮不要再调用画图工具。';
-}
-
 /** 画图工具：生成 -> 直接发群 -> 回执给模型。失败把原因喂回去让它如实转告 */
 // ── 画图后小表情（2026-10-24 指挥官指示）：每次真画完图，跟一张「营业中」贴纸 ──
 // 文件在 assets/（gitignore 挡着、不进仓库）；读不到就静默跳过，绝不碍着画图主线
@@ -778,12 +771,19 @@ function saveGeneratedImage(buf, tag) {
     console.warn('[bot] 生成图落盘失败（不影响发群）:', e.message);
   }
 }
-// 启动播种：把 generated/ 现存图全部入账（重启后引用旧图照样救得回来）
+// 启动播种：把 generated/ 现存图按修改时间从旧到新入账（保住最新的 200 张，防字母序挤光 draw-*）
 try {
-  for (const f of readdirSync(GEN_DIR)) {
-    try {
+  const entries = readdirSync(GEN_DIR)
+    .filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f))
+    .map((f) => {
       const fp = path.join(GEN_DIR, f);
-      if (!statSync(fp).isFile() || !/\.(png|jpe?g|gif|webp)$/i.test(f)) continue;
+      try { const st = statSync(fp); return st.isFile() ? { fp, mtimeMs: st.mtimeMs } : null; } catch { return null; }
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.mtimeMs - b.mtimeMs)
+    .slice(-SENT_IMAGE_PATHS_CAP);
+  for (const { fp } of entries) {
+    try {
       registerSentImagePath(createHash('md5').update(readFileSync(fp)).digest('hex'), fp);
     } catch { /* 单张坏了不挡其余 */ }
   }
@@ -883,6 +883,19 @@ function buildSystem(sessionId, extraSystem = '') {
     .join('\n\n');
 }
 
+/** 剥除孤立 UTF-16 代理项：JS 的 String.slice 按码元切，切在 emoji 中间会留半个代理项，
+ *  MiMo 网关会直接拒收并报 HTTP 400 Invalid request parameters（12-27 称呼重写实锤）。 */
+function stripLoneSurrogates(s) {
+  return String(s).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+}
+
+/** 按 Unicode 码点安全截断，不劈开 emoji 代理对 */
+function safeSlice(s, maxChars) {
+  const str = String(s ?? '');
+  if (str.length <= maxChars) return str.isWellFormed() ? str : stripLoneSurrogates(str);
+  return stripLoneSurrogates(Array.from(str).slice(0, maxChars).join(''));
+}
+
 async function callLLM(sessionId, messages, useTools, opts = {}) {
   const body = {
     model: cfg.model,
@@ -891,7 +904,8 @@ async function callLLM(sessionId, messages, useTools, opts = {}) {
   // 思考档可覆盖（意图判官用 disabled 提速；'default' = 不传，用模型默认）
   const thinking = opts.thinking !== undefined ? opts.thinking : cfg.thinking;
   if (thinking && thinking !== 'default') body.thinking = thinking;
-  if (useTools) body.tools = toolsNow();   // 按开关现过滤（search/imggen 关了工具就从清单里消失）
+  if (useTools) body.tools = toolsNow().filter(t => opts.allowImage !== false || t.function?.name !== 'generate_image');
+  const payload = JSON.stringify(body, (_, v) => (typeof v === 'string' && !v.isWellFormed() ? stripLoneSurrogates(v) : v));
 
   // 空包重试（2026-11-06 群内实锤：HTTP 200 + {} 空体直接落群——网关偶发空包）。
   // 只有「200 绿灯但没 choices」走重试；HTTP 硬错 / error 字段照旧当场抛，不耗时间。
@@ -912,7 +926,7 @@ async function callLLM(sessionId, messages, useTools, opts = {}) {
           // 自定义头放最后 —— 允许覆盖上面任何一条（有些中转商要自己的鉴权头）
           ...(cfg.llmHeaders ?? {}),
         },
-        body: JSON.stringify(body),
+        body: payload,
         // ⚠️ 必须带超时（2026-10-29 实锤：这里是主线唯一的无闸 fetch——对端挂起会让
         // 这条 @ 永远悬着）。5 分钟是思考模型+长上下文的安全上限，正常回复 5~60s 内回。
         signal: AbortSignal.timeout(5 * 60 * 1000),
@@ -1033,11 +1047,13 @@ function cleanToolArtifacts(s) {
     const looksLikeToolCall = /"(?:name|function|arguments|tool_use)"|'(?:name|function|arguments|input|tool_use|eom)'|toolu_[A-Za-z0-9_]+|<tool_call>|<\/tool/i.test(body);
     return looksLikeToolCall ? '' : m;
   });
-  // ② 行内代码只删除内容确实是工具调用的（比如 `{"name":"web_search",...}`），
-  //    普通行像 `config.mjs` 一律放行
-  out = out.replace(/`([^`\n]+)`/g, (m, body) => (
-    /^\s*[{<]|"name"|['"](?:tool_use|eom)['"]|toolu_[A-Za-z0-9_]+|tool/i.test(body.trim()) ? '' : m
-  ));
+  // ② 行内代码只删除内容确实是工具调用的（比如 `{"name":"web_search",...}` / `<tool_call>`），
+  //    普通行内代码如 `config.mjs`、`devtools`、`<div>`、`{a: 1}` 一律放行
+  out = out.replace(/`([^`\n]+)`/g, (m, body) => {
+    const t = body.trim();
+    const isToolSnippet = /"(?:name|function|arguments|tool_use)"|'(?:tool_use|eom)'|toolu_[A-Za-z0-9_]+|<\/?tool(?:_call)?\b/i.test(t);
+    return isToolSnippet ? '' : m;
+  });
   // ③ 伪标签对（<tool_call>…</tool_call> 或任意 <tag>{json}</tag> 包工具调用的）照删：
   //    这类语法群里正常聊天不会出现，剥了也不伤普通内容
   out = out.replace(/<tool_call>[\s\S]*?<\/tool(?:_call)?>/gi, '');
@@ -1119,7 +1135,7 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
   let drewImage = false;   // 本轮有没有真的调过 generate_image（防「嘴上画好了图却不存在」）
   let dumpRetries = 0;     // 内部块泄漏抢救失败的重打计数
   for (let round = 0; round < cfg.maxToolRounds; round++) {
-    const msg = await callLLM(sessionId, messages, true);
+    const msg = await callLLM(sessionId, messages, true, { allowImage: false });
     let toolCalls = msg.tool_calls?.length ? msg.tool_calls : null;
     const rawContent = typeof msg.content === 'string' ? msg.content : contentToText(msg.content ?? '');
     if (!toolCalls && CANNED_REFUSAL_RE.test(rawContent)) {
@@ -1175,8 +1191,7 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
         });
         messages.push({
           role: 'user',
-          content: '[系统提示：你说「画好了」，但这一轮你并没有真的调用 generate_image 工具，群里的图片并不存在。' +
-            '如果指挥官确实想要图，现在就调用 generate_image 工具；不想画或画不了就如实说，绝不许谎报。]',
+          content: '[系统提示：本轮功能分类已经完成，当前是文字回答环节，图片并未生成。请按用户当前诉求作答，不得声称或承诺生成图片。]',
         });
         continue;
       }
@@ -1201,10 +1216,7 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
       let args = {};
       try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { /* 保持空对象 */ }
       if (tc.function?.name === 'generate_image') {
-        // 脚本硬闸：提问/咨询形的话不准画（11-13 实锤），拦下后话术喂回让模型文字作答
-        const veto = drawToolVeto(userContent);
-        if (veto) return { tc, result: veto };
-        drewImage = true;   // 调过就算（哪怕失败，也已如实回报）
+        return { tc, result: '本轮由功能分类器选择文字回答，不能启动图片生成。请直接回答用户当前问题。' };
       }
       const gid = sessionId.startsWith('group-') ? sessionId.slice(6) : null;
       try {
@@ -1225,7 +1237,7 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
     role: 'user',
     content: '[系统提示：工具调用次数已达上限，请不要再调用任何工具，直接给出最终回答]',
   });
-  const final = await callLLM(sessionId, messages, true);
+  const final = await callLLM(sessionId, messages, true, { allowImage: false });
   const finalText = stripFakeDrawMark(cleanToolArtifacts(final.content ?? ''));
   // 10-30 评审：最终轮还带 tool_calls / 只吐空内容时，旧版返回空串——
   // @ 的人什么都收不到（群里静默）。兜底一句，起码知道占线挂了
@@ -1248,26 +1260,31 @@ async function compressHistory(gid) {
   // 用纯文字版拼摘要稿：m.content 可能是 parts 数组，直接插字符串会变成 [object Object]
   // user 条目 text 自带「名片(QQ号): 」身份前缀（12-08 起机械注入），直接透传保身份，
   // 不再套「群友:」外壳把名字抹掉；assistant 侧仍需柴郡标签。
-  const transcript = old.map((m) => (m.role === 'user' ? `${m.text ?? m.content}` : `柴郡: ${m.text ?? m.content}`)).join('\n');
+  const prevSummary = groupSummary.get(key);
+  const transcript = (prevSummary ? `[历史摘要]\n${prevSummary}\n\n[新增记录]\n` : '') +
+    old.map((m) => (m.role === 'user' ? `${m.text ?? m.content}` : `柴郡: ${m.text ?? m.content}`)).join('\n');
 
   try {
     // 不走 askLLM（10-24 评审）：askLLM 会套 systemPrompt 人设（摘要可能带喵味）
     // 和工具清单（理论上可能触发搜索白花钱）——压缩就是压缩，直调 callLLM 不带工具
-    const summary = (
-      await callLLM(
-        `summary-${gid}`,
-        [
-          {
-            role: 'system',
-            content: '你是上下文压缩器。把下面的群聊记录压成简明中文摘要（300 字以内），' +
-              '必须保留：人物、话题、结论、未解决的问题、关键事实与数字。' +
-              '只输出摘要本身，不要客套、不要 markdown、不要标题。',
-          },
-          { role: 'user', content: transcript },
-        ],
-        false,
-      )
-    ).trim();
+    const msg = await callLLM(
+      `summary-${gid}`,
+      [
+        {
+          role: 'system',
+          content: '你是上下文压缩器。把下面的群聊记录（含既有历史摘要）合并压成简明中文摘要（300 字以内），' +
+            '必须保留：人物、话题、结论、未解决的问题、关键事实与数字。' +
+            '只输出摘要本身，不要客套、不要 markdown、不要标题。',
+        },
+        { role: 'user', content: transcript },
+      ],
+      false,
+    );
+    const summary = String(msg?.content ?? '').trim();
+    if (!summary) {
+      console.warn('[bot] 上下文压缩返回空摘要，跳过');
+      return false;
+    }
 
     groupSummary.set(key, summary);
     history.set(key, keep);
@@ -1316,7 +1333,13 @@ function isAtMe(event, myUin, myNickname = '') {
   // 手打的只是字符不是 AT 段，原闸直接漏）。限句首匹配「@昵称」或「@柴郡」人设名，
   // 后面接词也算（「@柴油郡谢谢请我吃饭」同样是点名）；只兜群名片=昵称的场景，
   // 群名片带装饰前缀的（如 -ECN-柴油郡）打真 AT 不受影响、手打别名「@柴郡」照样命中。
-  const t = String(contentToText(event?.message ?? event));
+  const t = Array.isArray(event?.message)
+    ? extractUserText(event)
+    : typeof event?.message === 'string'
+      ? event.message
+      : typeof event === 'string'
+        ? event
+        : '';
   if (!myNickname) return /^\s*@\s*柴郡/.test(t);
   const re = new RegExp(`^\\s*@(?:${escapeRegExp(String(myNickname).trim())}|柴郡)`);
   return re.test(t);
@@ -1372,7 +1395,16 @@ function splitMessage(s, max) {
     let cur = '';
     const pushChunk = (txt) => {
       if (!txt) return;
-      while (txt.length > max) { blocks.push(txt.slice(0, max)); txt = txt.slice(max); }
+      if (txt.length > max) {
+        if (cur) { blocks.push(cur); cur = ''; }
+        const chars = Array.from(txt);
+        for (let i = 0; i < chars.length; i += max) {
+          const piece = chars.slice(i, i + max).join('');
+          if (i + max < chars.length) blocks.push(piece);
+          else cur = piece;
+        }
+        return;
+      }
       if (cur && (cur.length + txt.length) > max) { blocks.push(cur); cur = ''; }
       cur += txt;
     };
@@ -1514,8 +1546,8 @@ function parseCommand(raw) {
  * 玩家名允许空格/特殊符号，取「战绩」后面的整段。
  */
 function parseWtCommand(raw) {
-  const m = /^[#＃]\s*战绩[\s　]+([\s\S]+)$/.exec(raw.trim());
-  return m ? m[1].trim() : null;
+  const m = /^[#＃]\s*战绩(?:[\s　]+([\s\S]+))?$/.exec(String(raw ?? '').trim());
+  return m ? (m[1] ?? '').trim() : null;
 }
 
 /**
@@ -1523,7 +1555,7 @@ function parseWtCommand(raw) {
  * #搜索=网页搜索；#搜推（/ #x搜索 / #推特搜索）=X（推特）平台实时检索。
  */
 function parseGrokSearchCommand(raw) {
-  const m = /^[#＃]\s*(搜索|网页搜索|搜推|x搜索|推特搜索)(?:[\s　]+([\s\S]+))?$/.exec(String(raw ?? '').trim());
+  const m = /^[#＃]\s*(搜索|网页搜索|搜推|x搜索|推特搜索)(?:[\s　]+([\s\S]+))?$/i.exec(String(raw ?? '').trim());
   if (!m) return null;
   const t = m[1];
   const kind = (t === '搜推' || t.toLowerCase() === 'x搜索' || t === '推特搜索') ? 'x' : 'web';
@@ -1544,21 +1576,6 @@ function parseWifeCommand(raw) {
   const m = /^本命老婆(?:\s*[：:]?\s*([\s\S]*))?$/.exec(t);
   if (m) return { kind: 'fate', arg: (m[1] ?? '').trim() };
   return null;
-}
-
-/**
- * 生视频意图识别（和画图同理，宁漏勿错）。
- * 必须同时有「视频/影片/动画」关键词 + 动作词；纯提「视频」俩字不接。
- * 注意：parseDrawIntent 的文字产物名单里含「视频」，两闸互斥不抢活。
- */
-function parseVideoIntent(raw) {
-  let t = String(raw ?? '').trim();
-  t = t.replace(new RegExp(cfg.beaconTrigger, 'g'), '').trim();
-  if (!t || t.length > 80) return null;
-  if (/(脚本|代码|程序|文件|文档|表格|配置|翻译|总结|摘要|作文|文章|小说|歌词)/.test(t)) return null;
-  if (!/(视频|影片|动画)/.test(t)) return null;
-  if (!/(?:生成|画|做|来|出|拍|给我)/.test(t)) return null;
-  return t;
 }
 
 /**
@@ -1597,94 +1614,6 @@ async function translateVideoPrompt(sid, subj) {
 function looksLikeEnglishPrompt(t) {
   const cjk = (t.match(/[一-鿿]/g) ?? []).length;
   return t.length >= 40 && cjk / t.length < 0.15;
-}
-
-/**
- * 画图意图识别（意图强制路由的闸门）。
- * 命中：@ 后「画…」开头（画一张/画个/画大凤…），或「生成/来/出 …图(片/照片)」句式。
- * 原则：**宁漏勿错** —— 文字类产物（代码/脚本/文档…）绝对不接画，闲聊疑似灵活放行。
- * 返回要画的主题原文（交给翻译层 Plumbing 成英文 prompt），不命中返回 null。
- */
-function parseDrawIntent(raw) {
-  // 摘掉开头的 @某人和询呼词，剩下才是诉求本体
-  let t = String(raw ?? '').trim();
-  t = t.replace(new RegExp(cfg.beaconTrigger, 'g'), '').trim();
-  // 长度上限 5000（原 80，2026-10-22 指挥官指示）：精细画图需求（编号列表逐条提要求）
-  // 实测能到 150+ 字，80 上限把这种挡在闸门外、掉进普通对话被模型嘴上画图（坑 34 同族）。
-  // 误触风险不用怕：后面还有翻译层否决权（不是画图诉求回 NO）兜底。
-  if (!t || t.length > 5000) return null;
-  // 明确要的是文字/视频产物：接了必错，直接放行（视频走 vidgen 路由，别被画图闸抢走）
-  if (/(脚本|代码|程序|文件|文档|表格|配置|翻译|总结|摘要|作文|文章|小说|歌词|视频|影片|动画)/.test(t)) return null;
-  // 「画」必须在句首附近才算画图诉求（防「你上次画的大凤呢」这种越聊越歪的）
-  const headDraw = /^(?:帮我|给我|请|柴郡|出示)?[，,。！!～\s]{0,3}画[\s\S]{1,60}$/.test(t);
-  // 「画一张 X」「生成一张 X」：有量词就算（群里真实句式「生成一张赛车大凤」没有图字）
-  const counterDraw = /(?:画|生成)\s*(?:一|两|三)?\s*(?:张|幅|个|款|副)/.test(t);
-  // 「来张 X 的图」「生成 X 图片」：动词弱，必须有图字才认
-  const nounDraw = /(?:画|生成|来|出)\s*[^。？！]{0,50}(?:图|图片|照片)/.test(t);
-  // 「生成 X」「画 X」句首裸动词也接（10-31 群内实锤：「生成尼古喵喵中的主角佐藤雅尼子」
-  // 没有量词也没有图字，上面三条全漏 → 掉进带工具的正常对话，模型一抽风把内部工具块
-  // 整段当正文吐进群）。误触保护三道兜底：文字产物黑名单 + 长度上限 + 翻译层否决权，
-  // 「生成个跑腿脚本」「生成作文」根本到不了这。
-  const headGenerate = /^(?:帮我|给我|请|柴郡|出示)?[，,。！!～\s]{0,3}(?:画|生成)\s*\S[\s\S]{0,60}$/.test(t);
-  if (!headDraw && !counterDraw && !nounDraw && !headGenerate) return null;
-  return t;
-}
-
-/**
- * 唱歌意图（唱歌路由的闸门）：「唱歌 xxx」「唱首/唱一段/唱个/来一首 xxx」，
- * 裸「唱歌」也接（自由发挥）。返回话题原文（可为空串），不命中返回 null。
- */
-function parseSongIntent(raw) {
-  const t = String(raw ?? '').trim();
-  const m = /^(?:唱歌|唱首|唱一段|唱个|来一首|来首歌)\s*[：:]?\s*([\s\S]{0,60})$/.exec(t);
-  if (m) return m[1].trim();
-  const m2 = /^(?:唱|来一首)\s*[：:]\s*([\s\S]{1,60})$/.exec(t);
-  return m2 ? m2[1].trim() : null;
-}
-
-// 显式语音路由的长稿切段长度（视 TTS 合成/QQ 语音单条上限，约 1 分钟语音一段）。
-// 注意：这不是字数限制——指挥官明令「显式念=无视字数」（2026-11-01），任何长度都念，
-// 只是长稿自动分多条语音连发。
-const VOICE_CHUNK_CHARS = 220;
-
-/**
- * 语音回复意图（语音路由的闸门）。返回**完整原文**当话题（不剥触发词）——
- * 「用日语说一段小故事」这种语言/文风要求全在触发词里，剥了模型就不知道要念日语了。
- * 命中四类：
- *  ①「语音：xxx」「语音说 xxx」「用语音说 xxx」（显式点名要语音）
- *  ②「用<某种话>说/念/讲 xxx」——用日语说一段小故事…（话种列表白名单，宁漏勿错）
- *  ③「说/念/讲一段 xxx」——明确「要我开口」的句式（10-23 事故：被当文字诉求写成长文贴墙）
- *  ④「念一下（xx）」「念出来（xx）」（2026-11-01 群内实锤收编：光「念出来」掉普通闲聊后，
- *     模型自己回「我发不出声音」还被自动语音化念出来，体验拧巴）——念字开局=要点语音，
- *     与「语音：」同权同闸；主题跟着正文走（念一下telur 之类），空主题靠上下文承接。
- *     只锁「念」字打头，不收「说/讲」——「说一下你的看法」这种诉求句不能误触发语音。
- */
-function parseVoiceIntent(raw) {
-  const t = String(raw ?? '').trim();
-  if (!t) return null;
-  if (/^(?:用语音说|语音说|语音)\s*[：:]?\s*[\s\S]{2,120}$/.test(t)) return t;
-  if (/^用(?:日语|中文|英文|英语|韩语|法语|德语|俄语|粤语|普通话|东北话|四川话|河南话|广东话|方言|文言)\s*(?:说|念|讲|来一段|开个腔)\s*[\s\S]{2,100}$/.test(t)) return t;
-  if (/^(?:说|念|讲)\s*一段\s*[\s\S]{2,100}$/.test(t)) return t;
-  // ⑤「用<某种声线/腔调>说/念/讲」——2026-11-10 群内实锤（乐正绫声线念咏鹅漏闸成
-  //    文字表演）：语言白名单只认话种不认声线，这里收「声线/腔调/音色/嗓音」类修饰，
-  //    只锁「用」字开局 + 五十字内自带声线名词，别的一律宁漏勿错
-  if (/^用[^\s，。！？#＃]{1,20}?(?:的)?(?:声线|腔调|音色|嗓音|念法|唱腔)\s*(?:说|念|讲|来一段|开个腔)\s*[\s\S]{2,100}$/.test(t)) return t;
-  if (/^念(?:一下|出来|出来啦|出来吧|出来呗|给我听)\s*[，,。：:]?\s*[\s\S]{0,120}$/.test(t)) return t;
-  return null;
-}
-
-/**
- * 随机柴郡图意图（2026-10-29 指挥官指示）：「随机柴郡图」「来张柴郡猫猫」「抽一张柴郡表情包」…
- * 必须「柴郡」+「图/表情」+ 随机词三样齐全、句子短——裸「柴郡图」不抓（可能是闲聊），
- * 长句（问怎么画的）也不抓。返回原文，不命中 null。
- */
-function parseCatIntent(raw) {
-  const t = String(raw ?? '').trim();
-  if (!t || t.length > 20) return null;
-  if (!/柴郡/.test(t)) return null;
-  if (!/(图|图片|表情|动图|猫猫)/.test(t)) return null;
-  if (!/随机|[抽发]一?张|来[一]?张|换[一]?张|换[个张]/.test(t)) return null;
-  return t;
 }
 
 // ── 随机柴郡图图源：GitHub 仓库 1143520/chaijun（「柴郡 の 小窝」mao.1143520.xyz 的后端）──
@@ -1937,17 +1866,21 @@ function bvCacheSet(key, value) {
 }
 
 async function handleBilibili(link, userText, event, ctx, gid) {
-  // 链接之外的话（去掉QQ分享标题【…】后够长）当作对视频的提问
+  // 链接之外的话（剥掉完整 B站 URL、短链及 QQ 分享标题【…】后够长）当作对视频的提问
   const qRaw = userText
     .replace(/【[^】]*】/g, ' ')
+    .replace(/https?:\/\/(?:www\.|m\.)?bilibili\.com\/video\/[^\s"'<>]*/gi, ' ')
+    .replace(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z]+/gi, ' ')
     .replace(link, ' ')
     .replace(/-哔哩哔哩/g, ' ')
     .trim();
   const question = qRaw.length >= 4 ? qRaw : '';
 
   const bv = link.match(/BV[0-9A-Za-z]{10}/);
-  const pm = userText.match(/[?&]p=(\d+)/);
-  const key = `${bv ? bv[0] : link}:P${pm ? pm[1] : 1}:${question}`;
+  const pm = link.match(/[?&]p=(\d+)/i) ?? userText.match(/[?&]p=(\d+)/i);
+  const page = pm ? Math.max(1, parseInt(pm[1], 10)) : 1;
+  const target = (bv && page > 1 && !/[?&]p=\d+/i.test(link)) ? `${bv[0]}?p=${page}` : link;
+  const key = `${bv ? bv[0] : link}:P${page}:${question}`;
 
   const cached = bvCache.get(key);
   if (cached && Date.now() - cached.at < BV_CACHE_TTL) {
@@ -1959,7 +1892,7 @@ async function handleBilibili(link, userText, event, ctx, gid) {
   bvBusy.add(key);
   try {
     await ctx.reply(text('收到链接喵！咱这就去看片（720P 直传，看完就回～）'));
-    const r = await summarizeVideo(link, question, (line) =>
+    const r = await summarizeVideo(target, question, (line) =>
       console.log(`[bot] B站 群 ${gid}: ${line.slice(0, 50)}`));
 
     const reply = `📺 ${r.title}（${r.owner}｜${r.durationText}）\n\n${r.summary}`;
@@ -2086,7 +2019,7 @@ bot.onGroupMessage(async (event, ctx) => {
   // ⚠️ B站链接豁免这一条闸（2026-11-07 实锤回归：11-03 routeMatters 收口时,
   // 原「bv 路由在闸前」被搬成了「闸在路由前」——纯文本链接不@也不再总结）。
   // bv-only 的进 routeMatters 后首个分支就是 bv，命中即 return，不会误走对话。
-  if (!atMe && !(beacon && featureOn('beacon', true)) && !bvLink) return;   // 既没 @ 我、没喊寻呼、也不是 B 站链接，就当没看见
+  if (!atMe && !(beacon && featureOn('beacon', true)) && !(bvLink && featureOn('bilibili', true))) return;   // 既没 @ 我、没喊寻呼、也不是开启中的 B 站链接，就当没看见
 
   // 冷却：防刷屏（寻呼和正常回复共用一个闸门，免得刷爆）
   const now = Date.now();
@@ -2165,6 +2098,10 @@ async function routeMatters(event, ctx, gid, userText, atMe, cmd, bvLink) {
   // ── #搜索 / #搜推：Grok 实时联网搜索（12-09 指挥官接入，付费 0.06 元/次）──
   const grokCmd = parseGrokSearchCommand(userText);
   if (grokCmd) {
+    if (!featureOn('grokSearch', true)) {
+      try { await ctx.reply(text('Grok 搜索功能当前已关闭喵（可在面板功能开关里重新打开）')); } catch { /* ignore */ }
+      return;
+    }
     try {
       await handleGrokSearch(grokCmd.kind, grokCmd.q, event, ctx, gid);
     } catch (e) {
@@ -2219,57 +2156,89 @@ bot.onPrivateMessage((event, ctx) => {
 
 // @ 我之后的全部正事路由从这里整段承接（从 onGroupMessage 搬出来便于并发调用）；
 // 头部那几样解析产物直接当参数传进来，缩进保持原样、语义零变化。
+// ── 参考图归一化（12-27 实锤：编辑端点拒 QQ 转发 JPEG 变体，报
+// 「Invalid image file or mode」——渐进式/CMYK/MPO 这类怪格式）──
+// 对策：JPEG/WebP 参考图上传前用 ffmpeg 重编码成标准基线 JPEG（q95，RGB），
+// PNG 原样放行（实测端点收）；ffmpeg 不可用/失败时退回原始字节不挡路。
+const FFMPEG_CANDIDATES = [
+  'C:/Users/圣杯/ffmpeg/ffmpeg-8.1-essentials_build/bin/ffmpeg.exe',
+  'ffmpeg',
+];
+let ffmpegBin = null;
+function findFfmpeg() {
+  if (ffmpegBin !== null) return ffmpegBin;
+  ffmpegBin = '';
+  for (const candidate of FFMPEG_CANDIDATES) {
+    try {
+      execFileSync(candidate, ['-version'], { stdio: 'ignore', timeout: 5000, windowsHide: true });
+      ffmpegBin = candidate;
+      break;
+    } catch { /* 下一个候选 */ }
+  }
+  return ffmpegBin;
+}
+async function normalizeReferenceImage(raw) {
+  const isPng = raw.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  if (isPng) return raw;   // PNG 已实测端点收，不折腾（重编码反而可能爆体积）
+  const bin = findFfmpeg();
+  if (!bin) return raw;
+  const dir = mkdtempSync(path.join(tmpdir(), 'ref-'));
+  const inFile = path.join(dir, 'in.img');
+  const outFile = path.join(dir, 'out.jpg');
+  try {
+    writeFileSync(inFile, raw);
+    execFileSync(bin, ['-y', '-i', inFile, '-frames:v', '1', '-c:v', 'mjpeg', '-q:v', '2', '-pix_fmt', 'yuvj420p', outFile],
+      { stdio: 'ignore', timeout: 15000, windowsHide: true });
+    const out = readFileSync(outFile);
+    // 出来必须是真 JPEG 且非空才采纳，否则宁可交原图让上游给原话
+    if (out.length > 1024 && out[0] === 255 && out[1] === 216) {
+      console.log(`[bot] 🧼 参考图归一化：${Math.round(raw.length / 1024)}KB -> ${Math.round(out.length / 1024)}KB 基线 JPEG`);
+      return out;
+    }
+    return raw;
+  } catch (e) {
+    console.warn(`[bot] 参考图归一化失败（退回原图）：${e.message}`);
+    return raw;
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清理失败不挡事 */ }
+  }
+}
 async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
-  // 在 buildContent/随机图/翻译器之前截获，禁止引用文字和媒体描述混进 prompt。
-  if (atMe) {
+  let mediaAction = 'none';
+  let mediaRequest = userText;
+  const quotedMessages = new Map();
+  const loadReply = id => {
+    if (!quotedMessages.has(String(id))) quotedMessages.set(String(id), loadQuotedMessage(id));
+    return quotedMessages.get(String(id));
+  };
+  // 媒体功能只接受模型判意；管理命令直接交给既有命令处理。
+  if (atMe && !cmd) {
     try {
       if (await imageEdits.run({
         event, scope: gid, enabled: featureOn('imggen', true),
-        loadReply: id => getMsgResolvingUrls(id),
+        recentText: (history.get(`group-${gid}`) ?? []).slice(-6)
+          .map(item => `${item.role}: ${item.text ?? (typeof item.content === 'string' ? item.content : '[媒体]')}`).join('\n'),
+        loadReply,
         loadImage: async segment => {
           const loaded = await toDataUrl(segment, 'image/jpeg');
           if (!loaded?.dataUrl) throw new Error('参考图片加载失败，请重新附图');
-          return Buffer.from(loaded.dataUrl.slice(loaded.dataUrl.indexOf(',') + 1), 'base64');
+          return normalizeReferenceImage(Buffer.from(loaded.dataUrl.slice(loaded.dataUrl.indexOf(',') + 1), 'base64'));
         },
         // 铁令：原文直传，尤其不能经过 appearanceGate（会删掉用户否定/外形词）。
         // 日志必须有（11-19 教训：编辑路径全程零日志，排查只能靠猜时间线）
         ack: () => ctx.reply(text('收到喵，按指挥官给的图改，要等十几秒到一分钟～')),
-        // 语义判意（2026-11-23 指挥官拍板）：带参考图的消息先让模型判「是不是要改图」，
-        // 判完再路由。判官失灵（返回 null）由 image-edit.mjs 回退正则。
-        // 语义判意三分类（12-08 指挥官指令：所有引用一律模型判意）：
-        // edit=基于参考图改图 / draw=引用文字当素材文生图 / none=问句闲聊。
-        // 判意输入含当前消息+引用的消息全文与图片数（router 拼好传入），不再只看当前句。
-        judge: async (ctx) => {
-          const m = await callLLM('imgedit-judge', [
-            { role: 'system', content:
-              '你是意图分类器，只输出 JSON，不输出任何其他文字。' +
-              '群友 @ 机器人发来一段话，可能附带图片或引用了一条消息（消息与引用内容都附在后面）。' +
-              '判断诉求属于哪类（执行会真实花钱生成图片）：' +
-              '{"action":"edit"}=要基于参考图改图/以图作参考生成：改成/换成/去掉/加上/重画/再生成/换装/换背景/全身出镜等要动那张图的诉求；引用或附带里有图时，画/生成类诉求默认也归这类；' +
-              '{"action":"draw"}=要凭空生成一张新图、把引用的文字内容当画作素材：引用的消息没有图、只有文字（描写/设定/聊天记录）时，「根据这个生成/画一张」属于这类；' +
-              '{"action":"none"}=纯问句（生成什么了/用什么软件/生成完了吗）、评论夸赞、闲聊、与画图无关的诉求。' +
-              '注意：引用里到底有没有图片，以「（引用内含图片 N 张）」标注为准，不要靠猜。' +
-              '只回复 {"action":"edit"} 或 {"action":"draw"} 或 {"action":"none"}。' },
-            { role: 'user', content: String(ctx ?? '').slice(0, 600) },
-          ], false, { thinking: { type: 'disabled' } });
-          const raw = String(m?.content ?? '');
-          const b0 = raw.indexOf('{'), b1 = raw.lastIndexOf('}');
-          let verdict = null;
-          if (b0 >= 0 && b1 > b0) {
-            try {
-              const j = JSON.parse(raw.slice(b0, b1 + 1));
-              const a = String(j.action ?? '').toLowerCase();
-              if (a === 'edit' || a === 'draw' || a === 'none') verdict = a;
-              else if (j.edit === true) verdict = 'edit';
-              else if (j.edit === false) verdict = 'none';
-            } catch { /* JSON 破损按判官失灵处理 */ }
-          }
-          if (!verdict) {
-            console.warn(`[bot] 图生图判官没按格式回（${raw.slice(0, 60)}），回退正则`);
-            return null;
-          }
-          console.log(`[bot] 🧭 图生图判意：${verdict} <- ${String(ctx).slice(0, 40)}`);
-          return verdict;
+        judge: async context => {
+          const sid = `media-intent-${gid}`;
+          try {
+            const intent = await classifyMediaIntent(context,
+              messages => callLLM(sid, messages, false, { thinking: { type: "disabled" } }),
+              message => console.warn(`[bot] ${message}`));
+            mediaAction = intent.action;
+            const input = JSON.parse(context);
+            mediaRequest = [input.currentMessage, input.quotedMessage].filter(Boolean).join('\n');
+            console.log(`[bot] 🧭 功能判意：${mediaAction} <- ${String(userText).slice(0, 60)}`);
+            return mediaAction;
+          } finally { promptTokens.delete(sid); }
         },
         edit: async (prompt, references) => {
           console.log(`[bot] 🖌 图生图接管：${prompt.slice(0, 60)}（参考图 ${references.length} 张，共 ${Math.round(references.reduce((n, b) => n + b.length, 0) / 1024)}KB）`);
@@ -2285,41 +2254,38 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         send: output => { saveGeneratedImage(output, 'img2img'); return sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + output.toString('base64') } }, 120 * 1000); },
         // 引用判意=文生图接管（12-08 指挥官指令：引用纯文字「根据这个生成…」不再
         // 硬报「没有可用图片」——引用文字即素材，走与画图路由同一条翻译+生图管道）
-        draw: async ({ prompt: material }) => {
-          console.log('[bot] 🎨 引用判意=文生图接管：' + String(material).slice(0, 40));
-          // GIF 意图与画图路由同口径：动图/GIF/动画/会动/循环 → 走多帧 GIF 管道
-          const wantGif = /动图|动画|GIF|gif|会动|循环|反复|repeating/i.test(String(material));
+        draw: async ({ prompt: material, quotedText, animated: wantGif }) => {
+          console.log('[bot] 🎨 模型判意=文生图接管：' + String(material).slice(0, 40));
           await ctx.reply(text(wantGif
-            ? '收到喵，按引用的内容画 GIF 动图，动图比静态图慢（可能要一两分钟）～'
-            : '收到喵，按引用的内容画，要等十几秒到一分钟～'));
-          let p = await translateDrawPrompt('drawq-' + gid, material);
+            ? '收到喵，正在画 GIF 动图，可能要一两分钟～'
+            : '收到喵，正在画，要等十几秒到一分钟～'));
+          const sid = 'drawq-' + gid;
+          let p;
+          try {
+            p = !quotedText && looksLikeEnglishPrompt(material)
+              ? material : await translateDrawPrompt(sid, material);
+          } finally { promptTokens.delete(sid); }
           if (!p) throw new Error('这句没翻出画图 prompt（可能不像画图诉求），换个说法再试试喵');
           if (wantGif && !/animat|looping|GIF/i.test(p)) p += ', seamless looping animation, animated GIF with consecutive motion';
           const buf = wantGif ? await imggen.generateGif(p) : await imggen.generateImage(p);
           // 先落盘再发送（12-05 教训同款）
           saveGeneratedImage(buf, 'draw');
           await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
-          lastDrawByGroup.set(String(gid).startsWith('pv') ? gid : Number(gid), { prompt: p, subj: '(引用判意画)', at: Date.now() });
-          pushHistory(gid, 'user', material, displayName(event) + '(QQ:' + event.user_id + '): ' + String(material).slice(0, 60) + ' [要求按引用内容画图]');
-          pushHistory(gid, 'assistant', '[回 ' + displayName(event) + '] [已发引用判意图] 按引用的内容画好啦');
-          await ctx.reply(text('画好啦喵～按引用的内容画的'));
+          imageEdits.remember(gid, event.user_id, buf);
+          lastDrawByGroup.set(String(gid).startsWith('pv') ? gid : Number(gid), { prompt: p, subj: material, at: Date.now() });
+          pushHistory(gid, 'user', material, displayName(event) + '(QQ:' + event.user_id + '): ' + String(material).slice(0, 60) + ' [要求画图]');
+          pushHistory(gid, 'assistant', '[回 ' + displayName(event) + '] [已画图] 画好啦');
+          await ctx.reply(text('画好啦喵～'));
+          await sendDrawSticker(gid);
         },
       })) return;
     } catch (e) {
-      await ctx.reply(text(`图生图失败：${humanizeError(e)}`));
+      await ctx.reply(text(`功能处理失败：${humanizeError(e)}`));
       return;
     }
   }
 
-  // 不信模型的自觉（坑 34：它见惯「画好啦喵～」会跳过工具装成功），
-  // 命中画图句式时脚本直接接管：翻译 prompt -> 生图 -> 发群 -> 报告，
-  // 全程模型没有「装成功」的机会（翻 prompt 那步模型只当翻译器）。
-  // 改稿路由：刚画过的 10 分钟内，「性别错了/改一下/重画」这类没有画图句式的
-  // 追加意见也接管重画（沿用上次 prompt + 用户反馈），否则模型只会嘴上答应不干活。
-  // ── 随机柴郡图路由（2026-10-29 指挥官指示）：脚本直抓直发、不过模型——
-  // 随机在脚本里掷、图在脚本里下载，模型没有「嘴上发了」的机会（坑 34 同族预防）。
-  // 必须排在画图路由前面：「来张柴郡图」会被画图闸的 nounDraw 规则捞走。
-  const catSubj = atMe ? parseCatIntent(userText) : null;
+  const catSubj = mediaAction === "random_image";
   if (catSubj) {
     try {
       await ctx.reply(text('Nyahallo～去猫窝里翻一张出来喵，稍等～'));
@@ -2337,86 +2303,6 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     return;
   }
 
-  const lastDraw = lastDrawByGroup.get(gid);
-  const drawSubj = atMe ? parseDrawIntent(userText) : null;
-  const isRedraw = false; // 改图已由上方真实参考图通道接管，禁止历史 prompt 重画冒充编辑。
-  let drawVeto = false;   // 翻译层否决 = 不是画图诉求，退回正常对话（不许静默挂起）
-  if (drawSubj && !featureOn('imggen', true)) {
-    // 生图总闸关着：直接回歇业，不进普通对话（防模型嘴上承诺画却零动作，坑 34 同族）
-    console.log(`[bot] 群 ${gid} 生图业务已暂停，直接回绝 <- ${drawSubj.slice(0, 18)}`);
-    try { await ctx.reply(text('画画业务暂停营业喵，恢复时间等指挥官通知～')); } catch { /* 发不出去就算了 */ }
-    return;
-  }
-  if (drawSubj) {
-    const sid = `img-${gid}`;   // 独立翻译会话：不吃群聊记忆、不占 #上下文 额度
-    try {
-      // 英文详单直通：剥掉中文引导头（生成一张/画一张），原样发，最多补画质词；
-      // 改稿请求不直通（要结合上次 prompt 修改，必须过翻译层）
-      let prompt = null;
-      let englishDirect = false;
-      if (!isRedraw && looksLikeEnglishPrompt(drawSubj)) {
-        englishDirect = true;
-        prompt = drawSubj
-          .replace(/^(?:帮我|给我|请|柴郡|出示)?[，,。！!～\s]{0,3}(?:画|生成|来|出)\s*(?:一|两|三)?\s*(?:张|幅|个|款|副)?\s*/i, '')
-          .replace(/[。\s]+$/, '')
-          .trim();
-        if (!/detail|quality|sharp|8k|4k|high[- ]?res|photorealistic/i.test(prompt)) {
-          prompt += ', ultra-detailed, high quality, crisp detail';
-        }
-      }
-      if (!prompt) prompt = await translateDrawPrompt(sid, drawSubj, isRedraw ? lastDraw.prompt : '');
-      if (!prompt) {
-        // 翻译层否决：不是画图诉求，走正常对话继续
-        drawVeto = true;
-        console.log(`[bot] 群 ${gid} 画图意图被翻译层否决 <- ${drawSubj.slice(0, 18)}`);
-      } else {
-        // GIF 动图意图（2026-12-11 指挥官指示）：「动图/GIF/动画/会动/循环」这类词
-        // 出现就走多帧 GIF 管道；prompt 若没写动画要求，补一句循环动画定向词
-        // （文档口径：prompt 必须明确描述 GIF、连续动作和循环，否则只回静态图）
-        const wantGif = /动图|动画|GIF|gif|会动|循环|反复|repeating/i.test(drawSubj);
-        if (wantGif && !/animat|looping|GIF/i.test(prompt)) {
-          prompt += ', seamless looping animation, animated GIF with consecutive motion';
-        }
-        console.log(`[bot] 🎨 ${isRedraw ? '改稿路由' : englishDirect ? '意图路由（英文直通）' : '意图路由'}接管${wantGif ? '（GIF 动图）' : ''}：${drawSubj.slice(0, 30)}\n[bot]    prompt: ${prompt}`);
-        await ctx.reply(text(isRedraw
-          ? `收到喵，按「${drawSubj.slice(0, 20)}」重新画，要等十几秒～`
-          : wantGif
-            ? `正在给指挥官画「${drawSubj.slice(0, 30)}」的 GIF 动图喵，动图比静态图慢（可能要一两分钟），别急～`
-            : `正在给指挥官画「${drawSubj.slice(0, 30)}」喵，画画要等十几秒到一分钟，别急～`));
-
-        // 路由本身有 drewImage 语义：走到这步就必然真生成真发送，不存在嘴遁环节
-        const buf = wantGif ? await imggen.generateGif(prompt) : await imggen.generateImage(prompt);
-        // 大图 highway 慢传，给到 120s（坑 35）；先落盘再发送（12-05 实锤同款教训）
-        saveGeneratedImage(buf, 'draw');
-        await sendMediaSeg(gid, { type: 'image', data: { file: 'base64://' + buf.toString('base64') } }, 120 * 1000);
-        const caption = isRedraw
-          ? `改好啦喵～按「${drawSubj.slice(0, 30)}」重新画了一版`
-          : `画好啦喵～给指挥官画的是：${drawSubj}`;
-        await sendReply(ctx, caption, { strip: cfg.stripMarkdown });
-        await sendDrawSticker(gid);   // 画完跟一张「营业中」贴纸（意图/改稿两条线都在这）
-
-        // 记下这次的 prompt：10 分钟内的「改一下/性别错了」能接着改稿
-        lastDrawByGroup.set(gid, { prompt, subj: drawSubj, at: Date.now() });
-
-        // 进对话线（纯文字）：user 记诉求、assistant 记 [已画图]，之后可以接着聊这张画
-        pushHistory(gid, 'user', drawSubj, `${displayName(event)}: ${drawSubj}${isRedraw ? ' [要求改图]' : ' [要求画图]'}`);
-        pushHistory(gid, 'assistant', `[回 ${displayName(event)}] [已画图: ${drawSubj}] ${caption}`);
-      }
-    } catch (e) {
-      console.error(`[bot] 群 ${gid} 画图出错：`, e.message);
-      // 失败提示必须送达（22:41 事故：只 log 没发群里，指挥官干等）；再发不出去也留痕
-      try { await ctx.reply(text(`⚠️ 画画失败了喵：${humanizeError(e)}`)); }
-      catch (e2) { console.error('[bot] 画图失败提示也发不出去：', e2.message); }
-    } finally {
-      promptTokens.delete(sid);   // 独立会话的 token 数别留在表里越攒越多
-    }
-    if (!drawVeto) return;   // 接管成功或失败都到此为止；被否决才放行到正常对话
-  }
-
-  // ── 生视频意图强制路由（2026-10-21 上线）─────────────
-  // 放在 buildContent 之后（见下方调用处）：要支持图生视频，图来自消息本体或引用。
-  // 这里只留个声明位，实际接管在 buildContent 拿到媒体之后。
-
   // ── 管理指令：不走 LLM、不耗 token、立即返回 ──
   if (cmd) {
     try {
@@ -2431,7 +2317,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     return;
   }
 
-  const content = await buildContent(event);
+  const content = await buildContent(event, loadReply);
   if (!content) {
     // buildContent 返回空 = 整条消息没构建出任何内容——以前静默 return（幽灵静默同族），
     // 现在必须留痕：log + 群里说一声，别让 @ 的人干等
@@ -2451,7 +2337,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
   // ── 生视频意图强制路由（2026-10-21 上线；下午起支持图生视频）──
   // 放在 buildContent 之后：图生视频的图来自消息本体或引用（expandReplySegs 已并进 parts）。
   // 同画图路由：脚本接管（翻译 -> 提交 -> 轮询 -> 下载 -> 发群），模型没有装成功的机会。
-  const videoSubj = atMe ? parseVideoIntent(userText) : null;
+  const videoSubj = mediaAction === "video" ? mediaRequest : null;
   let vidVeto = false;
   if (videoSubj && !featureOn('vidgenEnabled', cfg.vidgenEnabled !== false)) {
     // 总闸关着：直接告知歇业，不放行进普通对话（免得模型嘴上承诺「这就生成」又装成功，坑 34 同族）
@@ -2502,7 +2388,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
   // ── 唱歌路由（2026-10-23 上线）：(唱歌) 标签是 mimo-v2.5-tts「预置音色」专属，
   // voicedesign 不能唱（官方互斥设计）——说话用捏的柴郡声线，唱歌借预置嗓子。
   // 流程：LLM 写歌词（独立小会话）→ (唱歌) 合成 → record 发群 → 🎵 歌词跟上。
-  const songSubj = atMe ? parseSongIntent(userText) : null;
+  const songSubj = mediaAction === "song" ? mediaRequest : null;
   if (songSubj !== null) {   // 注意用 !== null：话题为空串（裸「唱歌」）也是命中
     const sid = `sing-${gid}`;
     try {
@@ -2545,7 +2431,7 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
   // ── 语音回复路由（2026-10-23 上线：MiMo TTS + SnowLuma record 自动转 SILK）──
   // 触发：@ 说「语音：xxx」/「语音说 xxx」——脚本接管全程：LLM 出一段口语化回话
   // -> TTS 合成 wav -> record 段发群 -> 文字版跟上。模型没有装成功的机会。
-  const voiceSubj = atMe ? parseVoiceIntent(userText) : null;
+  const voiceSubj = mediaAction === "voice" ? mediaRequest : null;
   if (voiceSubj && !featureOn('tts', true)) {
     console.log(`[bot] 群 ${gid} 语音功能已暂停，直接回绝 <- ${voiceSubj.slice(0, 18)}`);
     try { await ctx.reply(text('语音功能暂停营业喵，恢复时间等指挥官通知～')); } catch { /* 发不出去就算了 */ }
@@ -2641,16 +2527,15 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     if (!isMasterUid(event.user_id) && /主人(?!公)/.test(reply)) {
       console.warn(`[bot] 📛 群 ${gid} 非主人被称「主人」，重写一把 <- ${displayName(event)}(QQ:${event.user_id})`);
       try {
-        const redo = await callLLM(`group-${gid}`, [
+        // 用独立 sessionId 防覆盖群聊 promptTokens；safeSlice 按码点截断防劈开 emoji（12-27 400 根因）
+        const redo = await callLLM(`rewrite-${gid}`, [
           { role: 'user', content:
-            `你刚才在群里回了这句话：
-「${reply.slice(0, 500)}」
-` +
+            `你刚才在群里回了这句话：\n「${safeSlice(reply, 2500)}」\n` +
             `说话的人不是主人——主人只有 QQ号 2237423553 一个，现在是 ${displayName(event)}（QQ:${event.user_id}）。` +
             `请重写这条回复：意思与口吻不变，改用对方名片称呼，不要出现「主人」二字，也不要提这次修正。只输出重写后的回复。` },
         ], false);
         const fixed = String(redo?.content ?? '').trim();
-        if (fixed) {
+        if (fixed && !CANNED_REFUSAL_RE.test(fixed)) {
           reply = fixed.trim();
           // [回 xxx] 伪装署名摘除（无反斜杠写法，避开宿主 heredoc 转义塌缩）
           if (reply.startsWith('[回')) {
@@ -2661,6 +2546,8 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
         }
       } catch (e) {
         console.error('[bot] 📛 称呼重写失败，放行原回复：', e.message);
+      } finally {
+        promptTokens.delete(`rewrite-${gid}`);
       }
     }
 

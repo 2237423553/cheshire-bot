@@ -34,10 +34,15 @@ export async function fetchStats(nick) {
     try {
       r = await Promise.any(hosts.map(async (host) => {
         try {
-          return await fetch(host + path, {
+          const res = await fetch(host + path, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
             signal: AbortSignal.timeout(15000),
           });
+          if (res.status >= 500) {
+            try { await res.body?.cancel(); } catch { /* ignore */ }
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res;
         } catch (e) {
           throw e instanceof Error ? e : new Error(String(e));
         }

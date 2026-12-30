@@ -30,8 +30,10 @@ check('空 buffer 判非', parseGif(Buffer.alloc(0)) === null);
 check('超短 buffer 判非', parseGif(Buffer.from('GIF89a')) === null);
 
 // 5) generateGif 参数闸
+try { await generateGif('test', { frames: 17 }); check('17 帧超官方上限被拒', false); }
+catch (e) { check('17 帧超官方上限被拒', /2~16/.test(e.message), e.message); }
 try { await generateGif('test', { frames: 100 }); check('帧数越界被拒', false); }
-catch (e) { check('帧数越界被拒', /2~64/.test(e.message), e.message); }
+catch (e) { check('帧数越界被拒', /2~16/.test(e.message), e.message); }
 try { await generateGif('test', { frameMs: 5000 }); check('帧时长越界被拒', false); }
 catch (e) { check('帧时长越界被拒', /20~2000/.test(e.message), e.message); }
 try { await generateGif('   '); check('空 prompt 被拒', false); }

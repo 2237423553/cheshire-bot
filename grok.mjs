@@ -40,7 +40,9 @@ async function grokSearch(url, query, maxResults) {
         throw Object.assign(new Error(`搜索接口 HTTP ${r.status}${t ? '：' + t.slice(0, 120) : ''}`), { http: true });
       }
       const j = await r.json().catch(() => null);
-      return (j?.results ?? j?.data?.results ?? [])
+      const rawList = j?.results ?? j?.data?.results;
+      if (!Array.isArray(rawList)) return [];
+      return rawList
         .map((x) => ({
           title: String(x?.title ?? '').trim(),
           url: String(x?.url ?? '').trim(),
@@ -51,7 +53,9 @@ async function grokSearch(url, query, maxResults) {
       if (e.http) throw e;
       lastErr = e.message;
       // 超时不磨：90s 一把太贵，群里的人等不起
-      if (e.name === 'TimeoutError' || e.name === 'AbortError') break;
+      if (e.name === 'TimeoutError' || e.name === 'AbortError') {
+        throw new Error('Grok 搜索超时（超过 90 秒）——稍后再试一次喵');
+      }
     }
   }
   throw new Error(`Grok 搜索连不上（网络抖动，重试 3 次都不行）：${lastErr}`);
@@ -67,7 +71,7 @@ export async function searchBoth(query, maxEach = 6) {
   const [w, x] = await Promise.allSettled([searchWeb(query, maxEach), searchX(query, maxEach)]);
   const web = w.status === 'fulfilled' ? w.value.map((r) => ({ ...r, via: 'web' })) : [];
   const xs = x.status === 'fulfilled' ? x.value.map((r) => ({ ...r, via: 'x' })) : [];
-  if (!web.length && !xs.length) {
+  if (w.status === 'rejected' && x.status === 'rejected') {
     const why = [w.reason?.message, x.reason?.message].filter(Boolean).join('；');
     throw new Error(why || '两路搜索都失败了');
   }

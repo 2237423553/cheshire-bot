@@ -19,15 +19,21 @@ import dns from 'node:dns';
 
 /** IP 字符串是否落在环回/私网/链路本地/CGNAT 段（IPv4 + IPv6） */
 export function isPrivateIp(ip) {
-  const v4 = String(ip);
+  const v4 = String(ip).replace(/^\[|\]$/g, '').toLowerCase();
   if (/^(?:0\.|10\.|127\.|169\.254\.|192\.168\.)/.test(v4)) return true;
   if (/^172\.(1[6-9]|2\d|3[01])\./.test(v4)) return true;
   if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(v4)) return true;   // 100.64/10 CGNAT
-  const v6 = v4.replace(/^\[|\]$/g, '').toLowerCase();
-  if (v6 === '::1' || v6 === '::') return true;
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
-  if (mapped) return isPrivateIp(mapped[1]);
-  return /^(?:f[cd]|fe[89ab])/.test(v6);   // fc00::/7 唯一本地 / fe80::/10 链路本地
+  if (!v4.includes(':')) return false;
+  if (v4 === '::1' || v4 === '::') return true;
+  const mappedDec = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v4);
+  if (mappedDec) return isPrivateIp(mappedDec[1]);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return isPrivateIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  }
+  return /^(?:f[cd]|fe[89ab])/.test(v4);   // fc00::/7 唯一本地 / fe80::/10 链路本地
 }
 
 /** 校验不通过抛 Error（人话）；通过返回解析好的 URL 对象 */
@@ -37,17 +43,18 @@ export async function assertSafeUrl(raw, allowHosts = []) {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new Error(`只支持 http/https 地址（收到 ${u.protocol}）`);
   }
-  const h = u.hostname.toLowerCase();
-  const hp = `${h}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
-  if (allowHosts.includes(h) || allowHosts.includes(hp)) return u;   // 白名单豁免（本地 Ollama 等）
-  if (h === 'localhost' || h === '::1' || h.startsWith('fc') || h.startsWith('fd') ||
-      /^(?:0\.|10\.|127\.|169\.254\.|192\.168\.)/.test(h) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) {
+  const hRaw = u.hostname.toLowerCase();
+  const h = hRaw.replace(/^\[|\]$/g, '');
+  const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+  const hp = `${hRaw}:${port}`;
+  const hpBare = `${h}:${port}`;
+  if (allowHosts.includes(hRaw) || allowHosts.includes(h) || allowHosts.includes(hp) || allowHosts.includes(hpBare)) return u;
+  if (h === 'localhost' || isPrivateIp(h)) {
     throw new Error(`拒绝请求内网/本机地址（${u.hostname}）`);
   }
   // 域名也得查——可能解析到私网（DNS rebinding）；查不到域名就把错留给 fetch 自然报
   try {
-    const addrs = await dns.promises.lookup(u.hostname, { all: true });
+    const addrs = await dns.promises.lookup(h, { all: true });
     if (addrs.some((a) => isPrivateIp(a.address))) {
       throw new Error(`域名 ${u.hostname} 解析到了内网地址，拒绝请求`);
     }
@@ -91,7 +98,10 @@ export function modelsUrlOf(chatUrl) {
  *  直接套 modelsUrlOf 会拼出 .../images/generations/models 这种 404 地址） */
 export function mediaModelsUrlOf(mediaUrl) {
   const s = String(mediaUrl).replace(/\/+$/, '');
-  return s.replace(/\/(?:images|videos)\/generations$/i, '/models');
+  if (/\/(?:images|videos)\/(?:generations|edits)$/i.test(s)) {
+    return s.replace(/\/(?:images|videos)\/(?:generations|edits)$/i, '/models');
+  }
+  return /\/models$/i.test(s) ? s : `${s}/models`;
 }
 
 /** 日志/群里展示用：只露头尾，别把整把钥匙贴出去 */
@@ -142,16 +152,13 @@ export const CANNED_REFUSAL_RE = /(?:the )?request was (?:rejected|blocked)|cons
  */
 export function parseHeaders(raw) {
   const out = {};
-  for (const line of String(raw ?? '').split(/[\n\r,;]+/)) {
+  const entries = String(raw ?? '').split(/[\n\r]+|[,;]\s*(?=[A-Za-z0-9_-]+\s*[:=])/);
+  for (const line of entries) {
     const s = line.trim();
     if (!s) continue;
-    let i = s.indexOf(':');
-    if (i < 1) i = s.indexOf('=');
-    if (i < 1) throw new Error(`请求头格式不对：${s}（要 Name: Value）`);
-    const name = s.slice(0, i).trim();
-    const value = s.slice(i + 1).trim();
-    if (!name) throw new Error(`请求头缺名字：${s}`);
-    out[name] = value;
+    const m = /^([A-Za-z0-9_-]+)\s*[:=]\s*([\s\S]*)$/.exec(s);
+    if (!m) throw new Error(`请求头格式不对：${s}（要 Name: Value）`);
+    out[m[1].trim()] = m[2].trim();
   }
   return out;
 }

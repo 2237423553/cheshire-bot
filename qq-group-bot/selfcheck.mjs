@@ -68,7 +68,8 @@ function processSnapshot() {
     // ⚠️ 不能只用 '*SnowLuma*' —— PowerShell 的 -like 不区分大小写，
     //    会把 Cherry Studio 的 snowluma-mcp（@snowluma\mcp\dist\server.js）误认成 SnowLuma 本体。
     //    认「跑的是 index.mjs」且「不是 mcp」才准。
-    "$snow=@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' -and $_.CommandLine -notlike '*mcp*' }).Count;" +
+    // 限定 ExecutablePath 落在 SnowLuma 目录，避免误计本机其他无关 node index.mjs 进程
+    "$snow=@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.ExecutablePath -like '*SnowLuma*' -and $_.CommandLine -like '*index.mjs*' -and $_.CommandLine -notlike '*mcp*' }).Count;" +
     "$bot=@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'bun.exe' -and $_.CommandLine -like '*bot.mjs*' }).Count;" +
     "Write-Output (\"qq=\"+$qq+\" snow=\"+$snow+\" bot=\"+$bot)"
   );
@@ -100,11 +101,17 @@ async function probeLLM() {
       }),
       signal: ctrl.signal,
     });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || j.error) return { state: BAD, detail: `HTTP ${r.status} ${clip(JSON.stringify(j.error ?? j), 40)}` };
-    const msg = j.choices?.[0]?.message ?? {};
+    const rawText = await r.text();
+    let j = null;
+    try { j = JSON.parse(rawText); } catch { /* 非 JSON */ }
+    if (!r.ok || j?.error) return { state: BAD, detail: `HTTP ${r.status} ${clip(JSON.stringify(j?.error ?? rawText), 40)}` };
+    if (!j || !Array.isArray(j.choices) || !j.choices[0]?.message) {
+      return { state: BAD, detail: `HTTP ${r.status} 返回结构异常（非 OpenAI JSON）：${clip(rawText, 40)}` };
+    }
+    const msg = j.choices[0].message;
     const out = clip(msg.content || msg.reasoning_content, 12);
-    return { state: OK, detail: `${cfg.model} 响应正常${out ? `：${out}` : ''}` };
+    if (!out) return { state: BAD, detail: `${cfg.model} 返回空内容` };
+    return { state: OK, detail: `${cfg.model} 响应正常：${out}` };
   } catch (e) {
     return { state: BAD, detail: e.name === 'AbortError' ? '请求超时(>60s)' : clip(e.message, 40) };
   } finally {

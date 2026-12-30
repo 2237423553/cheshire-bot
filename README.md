@@ -14,14 +14,14 @@ A Cheshire cat living in your QQ group. @-mention her to chat — she remembers 
 
 - 💬 **Chat** — @ her with text, a picture, or a short video; she answers in character, keeps the thread, and even accepts hand-typed `@柴郡 …` without the real AT segment
 - 💌 **Private chat** — DM her directly and she answers with the full skill set; only whitelisted QQ accounts get replies (everyone else is silently ignored)
-- 📺 **Watch a Bilibili video for you** — paste a `b23.tv` link anywhere and she pulls the video's stream, actually watches it, and replies with a full Chinese summary (times, key points); you can ask about that video afterwards and she remembers it. There's also a command-line tool (`bilibili-summarize.mjs`) that uses the exact same engine
-- 🔎 **Search the web** when a question isn't something she'd know
+- 📺 **Watch a Bilibili video for you** — paste a `b23.tv` / `bili2233.cn` link (or full URL with `?p=N`) anywhere and she pulls the stream, actually watches it, and replies with a full Chinese summary (auto-downgrades `720P → 360P` if the upstream hits its ~50 s fetch limit); you can ask about that video afterwards and she remembers it. There's also a command-line tool (`bilibili-summarize.mjs`) that uses the exact same engine
+- 🔎 **Search the web** via Exa MCP (supports keyed `exaMcpUrl` with automatic session re-handshake on HTTP 404) when a question isn't something she'd know
 - ⚡ **Real-time search via Grok** — @ her with `#搜索 <topic>` and she queries web pages **and** X (Twitter) in parallel, merged into one answer with per-item source tags; `#搜推 <topic>` digs X only. Behind a panel switch with a daily cap — for "what just happened" questions, not knowledge-base ones
 - 🎙 **Speak** — short replies come out as synthesized voice with the text copy right after; the voice itself is described in one natural-language sentence ("girl's voice, a bit haughty, purrs when pleased") and you can rewrite it anytime. Say `语音：…` or `念出来…` and she reads something out loud specifically — no length cap on that
 - 🎵 **Sing** — ask with `唱歌 xxx`, she writes the lyrics and performs them; singing uses its own separate service, so talking and singing can sound differently
 - 🐾 **Random Cheshire meme** — `随机柴郡图` pulls a random meme from a GitHub-hosted collection, no repeats in a run
-- 🖼 **Draw** — `画一张××`; within 10 minutes, `改一下` or `性别错了` gets a revision of the same picture. Ask for 动图/GIF/动画 and she generates an **animated GIF** (loop, 2–64 frames, verified frame-by-frame — static fakes are rejected, honestly reported). Moderation blocks or quota exhaustion are reported honestly instead of silently failing, and every error reply quotes the upstream's original message
-- 🎨 **Edit a real picture (image-to-image)** — quote or attach a picture and say `改图：…` / `把图片中的人物换成××` / `再生成一个第三人称视角的`; the edit request goes straight to a real image-edit endpoint with the quoted image as reference, and **your words are passed to the model verbatim** — no translator rewriting them (character names, negative requirements and appearance stay exactly as you typed them). Quote-intent is judged by the model in three ways: edit the quoted image / use quoted *text* as the prompt for a fresh draw / just chat about it — quoting text and saying "画…" no longer hard-errors. She replies "收到" right away, and every generated picture (drawn or edited) is archived to a local `generated/` folder so you don't have to dig it out of the chat
+- 🖼 **Draw** — `画一张××`; within 10 minutes, `改一下` or `性别错了` gets a revision of the same picture. Ask for 动图/GIF/动画 and she generates an **animated GIF** (loop, **2–16 frames**, verified frame-by-frame — static fakes are rejected, honestly reported). Moderation blocks or quota exhaustion are reported honestly instead of silently failing, and every error reply quotes the upstream's original message
+- 🎨 **Edit a real picture (image-to-image)** — quote or attach a picture and say `改图：…` / `把图片中的人物换成××` / `再生成一个第三人称视角的`; media routing is handled by a **unified 8-class model intent router** (`media-intent.mjs`: `none` / `edit` / `draw` / `gif` / `video` / `voice` / `song` / `random_image`, no keyword fallback — text-rewrite requests stay `none` with `generate_image` stripped). Edit requests go straight to `/v1/images/edits` with **your words passed verbatim**; non-PNG reference images are normalized to baseline JPEG via FFmpeg (`-frames:v 1` for MPO/multi-frame compatibility). Every generated picture is archived to `generated/` and indexed by md5 (newest 200 by `mtime`)
 - 💍 **Daily wife / check-in** — `签到` / `今日老婆` / `今日老婆2` / `本命老婆 <名字>` (all need an @). A fully scripted ship-girl lottery (591 characters, cube bookkeeping per user) — zero LLM tokens, and it never touches the chat memory
 - 🎬 **Make short videos** (15 s cap) — text-to-video, or image-to-video by quoting a picture
 - 📡 **Beacon** — shout the trigger phrase and get an instant scripted reply: zero tokens, proof she's alive
@@ -102,11 +102,10 @@ Also: `secrets.json` = LLM key + both OneBot tokens (hand-edit, restart); `promp
 
 | Key | Where | Meaning |
 |---|---|---|
-| `imggenUrl` / `imggenKey` / `imggenModel` | `mediaapi.json` (panel "生图 API" card) | OpenAI-compatible `/v1/images/generations`; the panel card has a live test button |
-| `imggenSize` / `imggenQuality` / `imggenAspectRatio` / `imggenResolution` | same | **Two parameter systems**: OpenAI gpt-image-family reads `imggenSize` + `imggenQuality`; xAI Grok family reads `imggenAspectRatio` + `imggenResolution` (and omitting quality = auto = lowest tier, so raise it before switching to Grok) |
-| `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json` (panel "生视频 API" card) | Async-task based; `vidgenMaxSeconds` is a hard cap (longer clips are discarded, not sent) |
-| `vidgenEnabled` | `switches.json` | Video master switch; off = @ requests get a polite "closed" reply |
-| `grokKey` | `mediaapi.json` | Grok search key (`#搜索`/`#搜推`); falls back to `imggenKey` if absent. Daily cap: `grokSearchDailyLimit` in `config.mjs` (default 30) |
+| `imggenUrl` / `imggenEditUrl` / `imggenKey` / `imggenModel` | `mediaapi.json` (panel "生图与编辑 API") | OpenAI-compatible `/v1/images/generations` & `/v1/images/edits`; supports custom headers (`imggenHeaders`, e.g. `APP-Code`) and a live test button |
+| `imggenSize` / `imggenQuality` / `imggenComplexity` / `imggenModeration` / `imggenAspectRatio` / `imggenResolution` | same | **Two parameter systems**: OpenAI gpt-image-family reads `size` + `quality` + `complexity` + `moderation`; xAI Grok family reads `aspectRatio` + `resolution` (all included in `MEDIA_OVERRIDE_KEYS`) |
+| `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json` (panel "视频 / 语音 / 搜索") | Async-task based (all 4 keys in `MEDIA_OVERRIDE_KEYS`); `vidgenMaxSeconds` is a hard cap (longer clips are discarded, not sent) |
+| `exaMcpUrl` / `grokKey` | `mediaapi.json` | Keyed Exa MCP endpoint (`?exaApiKey=...`) and Grok search key (`#搜索`/`#搜推`; falls back to `imggenKey` if absent). Daily cap: `grokSearchDailyLimit` in `config.mjs` (default 30) |
 
 ### Persona / copy / misc
 
@@ -130,19 +129,22 @@ deeper troubleshooting in [docs/03-坑与排错.md](docs/03-坑与排错.md) (Ch
       └ SnowLuma      WebUI :5099 ｜ OneBot HTTP :3000 ｜ OneBot WS :3001
           └ qq-group-bot (this repo)
               ├ bot.mjs        main: message flow / tool loop / commands / media / context
-              ├ bilibili.mjs   bilibili watcher (direct-stream + refuse-detection retry)
-              ├ exa.mjs        Exa MCP client (search / fetch)
+              ├ media-intent.mjs  unified 8-class model intent router (no keyword fallback)
+              ├ appearanceGate.mjs appearance-phrase guard for translated image prompts
+              ├ bilibili.mjs   bilibili watcher (bili2233.cn + adaptive 720P→360P downgrade)
+              ├ exa.mjs        Exa MCP client (keyed channel + 404 re-handshake)
               ├ grok.mjs       Grok real-time search (#搜索 web+X dual-route / #搜推)
-              ├ image-edit.mjs image-to-image editor (quote-intent judge + appearance gate)
+              ├ image-edit.mjs image-to-image editor (verbatim prompts + reference selection)
               ├ wife.mjs       daily-wife lottery (scripted, zero LLM tokens)
-              ├ api-panel.mjs / panel-page.mjs   local API config panel (web)
+              ├ api-panel.mjs / panel-page.mjs   redesigned local Web API panel (Morning Porcelain)
               ├ probe-suite.mjs                  4-point probe (basic/thinking/tools/vision)
               ├ llm-state.mjs / botctl.mjs       sole state writer / bot process control
               ├ wt.mjs         War Thunder stats (Thunderskill)
-              ├ imggen.mjs     image generation client
+              ├ imggen.mjs     image & animated GIF generation client (2–16 frames)
               ├ vidgen.mjs     video generation client (submit → poll → download)
-              ├ tts.mjs        speech synthesis (dual protocol) + singing client
-              └ foods.mjs      368 dishes, truly random draw (the model only writes blurbs)
+              ├ tts.mjs        speech synthesis (dual protocol) + independent singing client
+              ├ foods.mjs      368 dishes, truly random draw (no same-day duplicates)
+              └ regression-*.test.mjs            offline TDD regression suites (35 assertions)
           LLM: any OpenAI-compatible endpoint — pick in the local panel, swap without code changes
 
 ## Docs & known limits
@@ -177,10 +179,8 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
   手打「@柴郡 …」也能喊到她
 - 💌 **私聊**：加她好友直接发消息也能聊（全套功能都在），但只对白名单 QQ 反应，
   其他人的私聊一概不回、不留痕
-- 📺 **帮你看 B 站视频**：群里甩个 `b23.tv` 链接（**不用 @**），她自己取视频、自己看完，
-  用中文给你讲清楚讲明白；看完还能接着追问内容。命令行工具 `bilibili-summarize.mjs`
-  用的是同一套引擎
-- 🔎 **联网搜索**：群里聊到的她不知道的事，会自己上网查了再说
+- 📺 **帮你看 B 站视频**：群里甩个 `b23.tv` / `bili2233.cn` 链接或带 `?p=N` 的完整链接（**不用 @**），她自己取视频看完用中文总结；服务端拉大视频超时时自动从 `720P` 降档到 `360P` 重试，看完还能追问。命令行工具 `bilibili-summarize.mjs` 共用同一引擎
+- 🔎 **联网搜索**：走 Exa MCP（支持 `exaMcpUrl` 带 key 通道与 404 会话自动重握手），不会编造不知道的事
 - ⚡ **Grok 实时搜索**：@ 她 `#搜索 <内容>` 同时查**网页 + X 平台**双路合并
   （每条带来源标记，一路挂了另一路还活着就带部分结果走）；`#搜推 <内容>` 纯 X
   深挖。面板有总闸 + 日限额——专治「刚才发生的事」这类时效性问题
@@ -190,15 +190,10 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
 - 🎵 **唱歌**：说「唱歌 xxx」，她现写歌词现唱；唱歌走独立通道，可以和说话用不同的服务商
 - 🐾 **随机柴郡图**：说「随机柴郡图」从表情包库里真随机抽一张，连抽不重样
 - 🖼 **画画**：说「画一张××」就画；10 分钟内说「改一下」「性别错了」她会带着原 prompt 重画。
-  要「动图/GIF/动画」直接出**循环 GIF**（2~64 帧、逐字节验真，静态图混进来会挑出去，
+  要「动图/GIF/动画」直接出**循环 GIF**（**2~16 帧**、逐字节验真，静态图混进来会挑出去，
   全静态就明说绝不冒充）。审核拦截、限流这些都会如实说，不装死也不静默，
   报错还会附上服务商的**〔原话〕**，中转的推诿一眼看穿
-- 🎨 **图生图（真·改图）**：引用或附带一张图说「改图：…」「把图片中的人物换成××」
-  「再生成一个第三人称视角的」——走真正的图片编辑接口，引用的图就是参考图，
-  **你的原话逐字直达生图模型**（不经翻译改写：角色名、否定要求、外形描述都原样保留）。
-  引用判意由模型分三类：改引用的图 / 引用**文字**当素材直接文生图 / 单纯聊天——
-  引用一句话说「画…」不再硬报「没有可用图片」。她会先回「收到」再慢慢画；
-  所有生成的图（画的+改的）都会自动存一份到本地 `generated/` 文件夹，不用再去聊天记录里翻
+- 🎨 **图生图（真·改图）**：统一由 **`media-intent.mjs` 八分类模型判意**（`none/edit/draw/gif/video/voice/song/random_image`，删除关键词路由与正则兜底——「改成咏柴」等文字改写严格判 `none` 并禁用生图工具）。引用或附带图片说「改图：…」「把图片中的人物换成××」直接走 `/v1/images/edits`，**原话逐字直达**；非 PNG 参考图经本机 ffmpeg（`-frames:v 1` 兼容 MPO/多帧图）归一化为基线 JPEG 再上传；生成图自动落盘 `generated/` 并按修改时间建立最新 200 张 md5 台账
 - 💍 **今日老婆 / 签到**：`签到` / `今日老婆` / `今日老婆2` / `本命老婆 <名字>`（都需 @）。
   纯脚本的舰娘抽签（591 位池、按用户魔方记账），零 LLM 开销，与群聊记忆完全隔离
 - 🎬 **生成短视频**：15 秒内的小片段，文字生成、引用一张图也会图生视频
@@ -216,18 +211,22 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
       └ SnowLuma      WebUI :5099 ｜ OneBot HTTP :3000 ｜ OneBot WS :3001
           └ qq-group-bot（本仓库）
               ├ bot.mjs        主程序：消息流 / 工具循环 / 指令 / 媒体 / 上下文
-              ├ bilibili.mjs   B站看片引擎（直链直传 + 拒答重试）
-              ├ exa.mjs        Exa MCP 客户端（搜索/抓取）
+              ├ media-intent.mjs  统一八分类模型判意路由（无关键词兜底）
+              ├ appearanceGate.mjs 外形短语硬闸（防翻译器擅自加特征）
+              ├ bilibili.mjs   B站看片引擎（bili2233.cn + 720P→360P 自适应降档）
+              ├ exa.mjs        Exa MCP 客户端（带 key 通道 + 404 自动重握手）
               ├ grok.mjs       Grok 实时搜索（#搜索 网页+X 双路 / #搜推 纯X）
-              ├ image-edit.mjs 图生图编辑器（引用判意 + 外形硬闸）
+              ├ image-edit.mjs 图生图编辑器（原话直达 + 三级参考图选择）
               ├ wife.mjs       今日老婆抽签（纯脚本，零 LLM 开销）
-              ├ api-panel.mjs / panel-page.mjs   本地 API 配置面板（Web）
+              ├ api-panel.mjs / panel-page.mjs   新版 Web API 配置面板（晨光瓷白）
               ├ probe-suite.mjs                  四件套探测（基础/思考档/工具/视觉）
               ├ llm-state.mjs / botctl.mjs       llmstate+档案唯一写入口 / 机器人进程控制
               ├ wt.mjs         战争雷霆战绩查询（Thunderskill）
-              ├ imggen.mjs     文生图客户端
+              ├ imggen.mjs     文生图与循环 GIF 客户端（2~16 帧逐字节验真）
               ├ vidgen.mjs     文生/图生视频客户端（异步任务：提交→轮询→下载）
-              └ foods.mjs      368 道饭食真随机抽签（模型只写推荐语）
+              ├ tts.mjs        语音合成（双协议）+ 独立唱歌客户端
+              ├ foods.mjs      368 道饭食真随机抽签（单日三餐不重复）
+              └ regression-*.test.mjs            离线 TDD 回归测试套件（35 项断言）
           LLM：任意 OpenAI 兼容端点——本地面板里挑着换，不用改代码
 
 ## 快速开始
@@ -297,11 +296,11 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
 
 | 配置键 | 位置 | 说明 |
 |---|---|---|
-| `imggenUrl` / `imggenKey` / `imggenModel` | `mediaapi.json`（面板「生图 API」卡） | OpenAI 兼容 `/v1/images/generations`；面板卡上有实测按钮 |
-| `imggenSize` / `imggenQuality` / `imggenAspectRatio` / `imggenResolution` | 同上 | **参数两套体系**：OpenAI gpt-image 系认 `imggenSize`+`imggenQuality`；Grok 系认 `imggenAspectRatio`+`imggenResolution`（且不传 quality=auto=最低档，切 Grok 前记得调） |
-| `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json`（面板「生视频 API」卡） | 异步任务制；`vidgenMaxSeconds` 是成片时长硬上限（超了不发） |
+| `imggenUrl` / `imggenEditUrl` / `imggenKey` / `imggenModel` | `mediaapi.json`（面板「生图与编辑 API」） | OpenAI 兼容 `/v1/images/generations` & `/v1/images/edits`；支持 `imggenHeaders` 自定义头（如 `APP-Code`）与实测按钮 |
+| `imggenSize` / `imggenQuality` / `imggenComplexity` / `imggenModeration` / `imggenAspectRatio` / `imggenResolution` | 同上 | **参数两套体系**：OpenAI gpt-image 系认 `size`+`quality`+`complexity`+`moderation`；Grok 系认 `aspectRatio`+`resolution`（均已纳入 `MEDIA_OVERRIDE_KEYS`） |
+| `vidgenUrl` / `vidgenKey` / `vidgenModel` / `vidgenMaxSeconds` | `mediaapi.json`（面板「视频 / 语音 / 搜索」） | 异步任务制（4 键已纳入 `MEDIA_OVERRIDE_KEYS`）；`vidgenMaxSeconds` 是成片时长硬上限（超了不发） |
 | `vidgenEnabled` | `switches.json` | 生视频业务总闸，关了 @ 也直接回歇业 |
-| `grokKey` | `mediaapi.json` | Grok 搜索 Key（`#搜索`/`#搜推` 用，缺了回落 `imggenKey`）；日限额 `grokSearchDailyLimit` 在 `config.mjs`（默认 30） |
+| `exaMcpUrl` / `grokKey` | `mediaapi.json` | Exa MCP 带 key 通道（`?exaApiKey=...`）与 Grok 搜索 Key（`#搜索`/`#搜推` 用，缺了回落 `imggenKey`）；日限额 `grokSearchDailyLimit` 在 `config.mjs`（默认 30） |
 
 ### 人设 / 文案 / 其他
 

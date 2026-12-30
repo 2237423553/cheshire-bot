@@ -39,7 +39,7 @@ Write-Output ("node    : " + $snowNode)
 Get-CimInstance Win32_Process |
     Where-Object {
         ($_.Name -eq "bun.exe" -and $_.CommandLine -like "*bot.mjs*") -or
-        ($_.Name -eq "node.exe" -and $_.CommandLine -like "*index.mjs*" -and $_.CommandLine -notlike "*mcp*")
+        ($_.Name -eq "node.exe" -and $_.ExecutablePath -like "*SnowLuma*" -and $_.CommandLine -like "*index.mjs*" -and $_.CommandLine -notlike "*mcp*")
     } |
     ForEach-Object {
         Write-Output ("stop old PID " + $_.ProcessId)
@@ -57,14 +57,24 @@ Start-Process -FilePath $snowNode -ArgumentList "index.mjs" `
 
 $up = $false
 $port = 5099   # fallback if never detected
-# Scan 5099-5109 (same range as selfcheck.mjs): if 5099 is taken, SnowLuma falls back to 5100
+# Scan 5099-5109 (same range as selfcheck.mjs) using non-blocking BeginConnect
+# with 150ms timeout so closed loopback ports do not block ~2.1s each.
 for ($i = 0; $i -lt 60; $i++) {
     foreach ($p in 5099..5109) {
         $tcp = New-Object System.Net.Sockets.TcpClient
-        try { $tcp.Connect("127.0.0.1", $p); $tcp.Close(); $up = $true; $port = $p; break } catch { }
+        try {
+            $iar = $tcp.BeginConnect("127.0.0.1", $p, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(150, $false) -and $tcp.Connected) {
+                $tcp.EndConnect($iar)
+                $up = $true
+                $port = $p
+                break
+            }
+        } catch { }
+        finally { $tcp.Dispose() }
     }
     if ($up) { break }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 300
 }
 if ($up) { Write-Output ("        OK - admin webui is listening on port " + $port) }
 else     { Write-Output "        WARN - webui not up yet, see SnowLuma\snowluma.err" }

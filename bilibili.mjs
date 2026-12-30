@@ -27,15 +27,22 @@ const MAX_VIDEO_BYTES = 290 * 1024 * 1024;
 /** 从一段文本里抠出B站视频入口：BV 号优先，其次官方短链（b23.tv / bili2233.cn）。没有返回 null */
 export function extractBvLink(text) {
   const s = String(text ?? '');
-  const bv = s.match(/BV[0-9A-Za-z]{10}/);
+  const full = s.match(/https?:\/\/(?:www\.|m\.)?bilibili\.com\/video\/(BV[0-9A-Za-z]{10})[^\s"'<>]*/i);
+  if (full) {
+    const p = pageOf(full[0]);
+    return p ? `${full[1]}?p=${p}` : full[1];
+  }
+  const bv = s.match(/BV[0-9A-Za-z]{10}(?:\?p=\d+)?/);
   if (bv) return bv[0];
   const short = s.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z]+/i);
   return short ? short[0] : null;
 }
 
 function pageOf(url) {
-  const m = String(url).match(/[?&]p=(\d+)/);
-  return m ? parseInt(m[1], 10) : 1;
+  const m = String(url).match(/[?&]p=(\d+)/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return n >= 1 ? n : 1;
 }
 
 /** 输入归一成 BV 号（b23.tv 短链要跟一次重定向） */
@@ -44,7 +51,7 @@ export async function resolveBV(input) {
   if (!s) throw new Error('没给链接或 BV 号');
 
   const bv = s.match(/BV[0-9A-Za-z]{10}/);
-  if (bv) return { bvid: bv[0], page: pageOf(s) };
+  if (bv) return { bvid: bv[0], page: pageOf(s) ?? 1 };
 
   if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
   const r = await fetch(s, {
@@ -56,7 +63,7 @@ export async function resolveBV(input) {
   const finalUrl = r.url ?? '';
   const bv2 = finalUrl.match(/BV[0-9A-Za-z]{10}/);
   if (!bv2) throw new Error(`短链没解析出 BV 号（最终落到：${finalUrl.slice(0, 120)}）`);
-  return { bvid: bv2[0], page: pageOf(s) || pageOf(finalUrl) };
+  return { bvid: bv2[0], page: pageOf(s) ?? pageOf(finalUrl) ?? 1 };
 }
 
 /** view API 拿标题 / 分P / cid */
@@ -79,9 +86,15 @@ export async function fetchView(bvid) {
   };
 }
 
-/** playurl API 拿音画合一 mp4 直链；720P 超限自动降 360P */
-export async function fetchDirectUrl(bvid, cid, log = () => {}) {
-  for (const qn of [64, 16]) {
+/** playurl API 拿音画合一 mp4 直链。
+ *  ⚠️ 官方口径 URL 直传上限 300MB，但实际瓶颈是 MiMo 服务端拉直链约 50s 内部时限
+ *  （12-20 实锤：91.1MB/13min 三连 500 且都精准挂 ~51s；本地实测 B 站 CDN ~1MB/s，
+ *  91MB 要 94s 拉不完；360P 34MB 拉 35s → 端到端 200 出总结）。
+ *  html5 直链平台只有 720P/360P 两档（qn=32 实测回落 360P；DASH 流要登录，不做）。
+ *  策略：720P 默认先试（≤290MB 就给，服务端拉取速度不恒定，不拍死线预降档）；
+ *  forceQn=16 用于模型 500 后的第二把——降 360P 提高拉取成功率，而非同质量空磨。 */
+export async function fetchDirectUrl(bvid, cid, log = () => {}, forceQn = null) {
+  for (const qn of forceQn ? [forceQn] : [64, 16]) {
     const u = `https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=${qn}&platform=html5&high_quality=1`;
     const r = await fetch(u, {
       headers: { 'User-Agent': UA_API, Referer: 'https://www.bilibili.com/' },
@@ -92,10 +105,12 @@ export async function fetchDirectUrl(bvid, cid, log = () => {}) {
     const durl = j.data?.durl?.[0];
     if (!durl?.url) throw new Error('playurl 返回里没有 durl.url（视频可能是会员/付费/充电专属，走不通）');
     const mb = ((durl.size ?? 0) / 1024 / 1024).toFixed(1);
+    // qn=32（480P）实测被 B 站回落成 360P，请求 64/16 之外的档位没有意义
     if ((durl.size ?? 0) <= MAX_VIDEO_BYTES) return { url: durl.url, quality: j.data.quality, sizeMB: mb };
     log(`${qn === 64 ? '720P' : '360P'} 有 ${mb}MB，超 ${Math.floor(MAX_VIDEO_BYTES / 1048576)}MB 上限，${qn === 64 ? '降 360P 再试' : '没办法了'}`);
+    if (qn === 16) throw new Error('360P 也超过 300MB 上限 —— 视频太长，总结不了');
   }
-  throw new Error('720P/360P 都超 300MB 上限 —— 视频太长，总结不了（得下载压缩或走字幕路线）');
+  throw new Error('拿不到可用的视频直链');
 }
 
 /** 秒 → 「x分x秒」 */
@@ -132,7 +147,11 @@ async function callLLM(body) {
     goodBody = await r.text();
     let j = null;
     try { j = JSON.parse(goodBody.length ? goodBody : 'null'); }
-    catch { continue; }   // 非 JSON：下一把再试（现场在 goodBody，循环外留证）
+    catch {
+      // HTTP 硬错（如 500/502 HTML 网关页）保留状态码立即抛出，供 summarizeVideo 识别降档
+      if (!r.ok) throw new Error(`LLM HTTP ${r.status}: ${goodBody.slice(0, 120)}`);
+      continue;   // 200 非 JSON：下一把再试（现场在 goodBody，循环外留证）
+    }
     if (!r.ok) throw new Error(`LLM HTTP ${r.status}: ${String(j?.error?.message ?? goodBody.slice(0, 120))}`);
     if (j?.error) throw new Error(`LLM 错误: ${JSON.stringify(j.error).slice(0, 300)}`);
     if (!j?.choices) throw new Error(`LLM 返回结构不对（HTTP ${r.status}）：${goodBody.slice(0, 100)}`);
@@ -196,8 +215,9 @@ export async function summarizeVideo(input, question = '', onStep = () => {}) {
   let modTries = 0;
   let emptyTries = 0;      // 「200 空正文」重试计次（只想不写的思考模型空包）
   let zhRetried = false;   // 语言MISS（英文出稿）重打计次：只放一次额外轮
+  let forceQn = null;      // 模型 500 后降 360P 重试（12-20 拉取超时实锤的同质量空磨反例）
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const { url: directUrl, quality, sizeMB } = await fetchDirectUrl(bvid, pg.cid, (m) => onStep(m));
+    const { url: directUrl, quality, sizeMB } = await fetchDirectUrl(bvid, pg.cid, (m) => onStep(m), forceQn);
     onStep(`直链到手：${quality}P / ${sizeMB}MB（第 ${attempt} 次，签名链接现取现喂）`);
 
     let j;
@@ -214,19 +234,24 @@ export async function summarizeVideo(input, question = '', onStep = () => {}) {
             ],
           },
         ],
-        thinking: cfg.thinking, // MiMo「自动」档，实测 200 接受
+        ...(cfg.thinking && cfg.thinking !== 'default' ? { thinking: cfg.thinking } : {}),
       });
     } catch (e) {
-      // 大片直传被上游拒是定局（12-06 实锤 4 连 500 / 12-12 实锤 111.7MB
-      // HTTP 400「Param Incorrect」；小片 4.6MB 直传没事）。压缩到 30MB
-      // base64 的路线（12-12 试过：208kbps 重编码）画质糊穿，fps=2 采样下
-      // 细节根本认不出来——指挥官裁决：不压了，太大就明说看不了（12-12）。
-      // 状态码从报错话里抠（HTTP xxx / 200 裹 {"error":{"code":"500"}} 两形态），
-      // 抠得到且片大（>30MB）就报人话；其余照旧抛。
-      const sm = /HTTP (\d{3})/.exec(e.message) ?? /"code":"(\d{3})"/.exec(e.message);
+      // 错误分流（12-20 实锤修正：旧版把任何 HTTP 错误 + >30MB 一律说成「太大」，
+      // 掩盖了真实病因）。状态码从报错话里抠（HTTP xxx / 200 裹 {"error":{"code":"500"}}）：
+      // · 400 类 = 参数被拒（12-12 实锤形态），片大才报「太大」人话
+      // · 500/502/504 类 = 服务端拉直链超时/处理失败：720P 还没降过档就降 360P 重试
+      //   （成功上限提质量、失败换低档，比固定预降档更吃服务端拉取速度的波动）；
+      //   已是 360P 才如实报错带原话，不冒充「太大」
+      const sm = /HTTP (\d{3})/.exec(e.message) ?? /"code"\s*:\s*"?(\d{3})"?/.exec(e.message);
       const status = sm ? Number(sm[1]) : 0;
-      if (status && Number(sizeMB) > 30) {
+      if (status === 400 && Number(sizeMB) > 30) {
         throw new Error(`这条视频太大（${sizeMB}MB，模型直传看不了这么大部头的），换条短点的视频喵`);
+      }
+      if ([500, 502, 504].includes(status) && quality !== 16) {
+        forceQn = 16;
+        onStep(`服务端处理 ${quality}P 失败（多半是拉直链超时），下一把降 360P 再试…`);
+        continue;
       }
       throw e;
     }
@@ -264,7 +289,7 @@ export async function summarizeVideo(input, question = '', onStep = () => {}) {
       return ascii < 60 || cjk * 1.2 >= ascii;   // 短稿（<60 个字母）不算翻车；汉字达到英文字母量级即算中文
     })();
     if (!ratio) {
-      if (!zhRetried) {
+      if (!zhRetried && attempt < 3) {
         zhRetried = true;
         onStep('总结写成英文了，敲打一把让乖乖说中文再试…');
         continue;

@@ -116,6 +116,8 @@ export async function generateVideo(prompt, imageDataUrl = '') {
       if (j?.error) throw new Error(`生视频任务失败：${msg.slice(0, 120)}`);
       continue;   // 轮询侧非 2xx（401/429/5xx）但没带 error 体：真挂账下次再试一把，下一轮继续
     }
+    if (!j || typeof j !== 'object') continue;   // HTTP 200 但响应体截断/非 JSON：继续轮询，不中断已付费任务
+    notFound = 0;
     if (j.status === 'done') {
       // 指挥官限额：成片最长 15 秒（2026-10-21 加）。超限就弃用不发（费用照扣，但绝不让超长片进群）
       const dur = Number(j.video?.duration ?? 0);
@@ -129,19 +131,23 @@ export async function generateVideo(prompt, imageDataUrl = '') {
       // 成片地址可能是站内相对路径，也可能返回绝对 URL——字符串硬拼会把绝对地址拼坏
       //（10-24 评审）。绝对的原样用，相对的才挂 baseOf()
       const dlUrl = /^https?:\/\//i.test(url) ? url : baseOf() + url;
+      const sameOrigin = (() => {
+        try { return new URL(dlUrl).origin === new URL(cfg.vidgenUrl).origin; } catch { return false; }
+      })();
       let buf = null;
       let dlErr = '';
-      let drHeaders = {};   // 上一把下载响应的头（取 Retry-After 用）
+      let drHeaders = null;   // 上一把下载响应的 Headers（取 Retry-After 用）
       for (let d = 0; d < 4 && !buf; d++) {
         if (d > 0) {
           // 有 Retry-After 就按它等，没有就固定歇 10s
-          const wait = Math.min(Number(drHeaders['retry-after'] ?? 0) * 1000 || 10000, 60000);
+          const ra = Number(drHeaders?.get?.('retry-after') ?? 0);
+          const wait = Math.min(ra * 1000 || 10000, 60000);
           console.log(`[bot] 🎬 视频下载失败（${dlErr}），${Math.round(wait / 1000)}s 后重试（第 ${d}/3 次）`);
           await new Promise((res) => setTimeout(res, wait));
         }
         try {
           const dr = await fetch(dlUrl, {
-            headers: { 'Authorization': `Bearer ${cfg.vidgenKey}` },
+            headers: sameOrigin ? { 'Authorization': `Bearer ${cfg.vidgenKey}` } : {},
             signal: AbortSignal.timeout(120 * 1000),
           });
           drHeaders = dr.headers;

@@ -19,8 +19,17 @@ const TIMEOUT = 120 * 1000;   // 实测合成几秒就回；超时给足防误�
 /** 豆包语音大模型（火山引擎官方协议）走不走：ttsUrl 指到 openspeech.bytedance.com 即切换。
  *  官方接口不是 OpenAI 兼容格式（X-Api-Key + X-Api-Resource-Id 头，req_params 包一层），
  *  所以单独一条请求/解析路径；MiMo 路径原样保留。 */
+function isVolcUrl(u) {
+  return /openspeech\.bytedance\.com/i.test(String(u ?? ''));
+}
+
 function isVolc() {
-  return /openspeech\.bytedance\.com/i.test(String(cfg.ttsUrl));
+  return isVolcUrl(cfg.ttsUrl);
+}
+
+function effectiveSingKey() {
+  const k = String(cfg.ttsSingKey ?? '').trim();
+  return k && !/在这里填/.test(k) ? k : cfg.ttsKey;
 }
 
 /** 从豆包单向流（HTTP chunked）里抠出所有拼接的 JSON 对象——响应是多个 JSON 对象
@@ -57,7 +66,7 @@ async function volcRequest(text, instructions) {
       ...(instructions.length ? { context_texts: instructions } : {}),   // 语音指令：2.0 音色专属，不计费
     },
   };
-  let r;
+  let r, raw;
   try {
     r = await fetch(cfg.ttsUrl, {
       method: 'POST',
@@ -69,11 +78,11 @@ async function volcRequest(text, instructions) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT),
     });
+    raw = await r.text();
   } catch (e) {
     throw new Error((e.name === 'TimeoutError' || e.name === 'AbortError') ? '语音合成超时（超过 2 分钟）' : `连不上 TTS 接口：${e.message}`);
   }
 
-  const raw = await r.text();
   if (!r.ok && !raw) throw new Error(`语音合成失败（HTTP ${r.status}）`);
   // 出错时响应是普通 JSON；流式成功时是拼接 JSON 块——统一走切块解析
   const objs = splitJsonObjects(raw);
@@ -85,10 +94,11 @@ async function volcRequest(text, instructions) {
     if (code === 20000000) continue;   // 流结束信号（实测 body：code 非 0 但 message=OK、data=null——文档说「非 0 即失败」是骗人的，以实测为准）
     if (code !== 0) {
       const msg = String(j.message ?? `错误码 ${j.code}`);
-      const kind = classifyUpstreamError(0, j.message ?? j.code);
+      const kind = classifyUpstreamError(r.status, j.message ?? j.code);
       if (kind === 'moderation') {
         throw new Error('⛔ 这段话被 TTS 服务的安全审核拦了——念不了，换个说法试试吧');
       }
+      if (kind === 'key') throw new Error('TTS API Key 无效（401）');
       if (kind === 'quota') {
         throw new Error('⛔ TTS API 没钱了——等指挥官去控制台处理，别再试了');
       }
@@ -210,7 +220,8 @@ export async function generateSong(lyrics, style = '') {
   if (!l) throw new Error('没给要唱的歌词');
   if (l.length > 600) throw new Error('歌词太长了（上限 600 字）');
 
-  if (isVolc()) {
+  const singUrl = String(cfg.ttsSingUrl || cfg.ttsUrl || '').trim();
+  if (isVolcUrl(singUrl)) {
     return singCreate(`用一位清甜俏皮的年轻女声、轻轻带点气声，${style ? `${String(style).trim().slice(0, 30)}地` : '欢快投入地'}唱下面这段歌词，把词咬清楚：\n${l}`);
   }
 
@@ -222,18 +233,18 @@ export async function generateSong(lyrics, style = '') {
       { role: 'assistant', content: `(唱歌)${l}` },
     ],
     audio: { format: 'wav', voice: cfg.ttsSingVoice },
-  }, { url: cfg.ttsUrl, key: cfg.ttsKey });
+  }, { url: singUrl, key: effectiveSingKey() });
 }
 
 /** Seed Audio 1.0 合成（豆包音频生成模型）：POST /api/v3/tts/create，
  *  扁平请求体 { model, text_prompt }，响应 JSON { audio: base64 wav }——
  *  和 TTS 的 req_params 嵌套不是一套形状（10-27 实测）。 */
 async function singCreate(textPrompt) {
-  if (!cfg.ttsKey || /在这里填/.test(String(cfg.ttsKey))) {
-    throw new Error('唱歌还差豆包的 API Key（ttsKey 没配）喵');
+  const key = effectiveSingKey();
+  if (!key || /在这里填/.test(String(key))) {
+    throw new Error('唱歌还差豆包的 API Key（ttsSingKey/ttsKey 没配）喵');
   }
-  // 只认指向 bytedance 的自定义端点（config 默认给的是 MiMo 借道地址，别喂进来）
-  const url = /openspeech\.bytedance\.com/i.test(String(cfg.ttsSingUrl))
+  const url = isVolcUrl(cfg.ttsSingUrl)
     ? cfg.ttsSingUrl
     : 'https://openspeech.bytedance.com/api/v3/tts/create';
   let r;
@@ -241,7 +252,7 @@ async function singCreate(textPrompt) {
     r = await fetch(url, {
       method: 'POST',
       headers: {
-        'X-Api-Key': cfg.ttsKey,
+        'X-Api-Key': key,
         'X-Api-Resource-Id': cfg.ttsSingModel || 'seed-audio-1.0',
         'Content-Type': 'application/json',
       },

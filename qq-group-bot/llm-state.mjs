@@ -16,9 +16,9 @@ const __dir = path.dirname(fileURLToPath(import.meta.url));
 export const STATE_PATH = path.join(__dir, 'llmstate.json');
 export const PROFILES_PATH = path.join(__dir, 'llm-profiles.json');
 
-/** 原子写：先写 .tmp 再 rename（Windows 上 rename 覆盖已有文件可靠） */
+/** 原子写：先写唯一 .tmp 再 rename（防并发写竞态，Windows 上 rename 覆盖已有文件可靠） */
 function writeAtomic(file, obj) {
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
   fs.renameSync(tmp, file);
 }
@@ -48,15 +48,18 @@ export function loadState() {
   }
 }
 
-/** 全量写 llmstate 六字段。传 undefined/null 的字段不落盘（config.mjs 会回默认值） */
-export function saveState({ llmUrl, llmKey, model, thinking, modelList, llmHeaders }) {
+/** 全量写 llmstate 字段（保留既有 masterUids，传 undefined/null 的字段不落盘） */
+export function saveState({ llmUrl, llmKey, model, thinking, modelList, llmHeaders, masterUids }) {
+  const prev = loadState();
   const o = {};
   if (llmUrl != null && llmUrl !== '') o.llmUrl = llmUrl;
   if (llmKey != null && llmKey !== '') o.llmKey = llmKey;
   if (model != null && model !== '') o.model = model;
-  if (thinking != null) o.thinking = thinking;          // null 视为「不传思考参数」，合法值
+  if (thinking != null) o.thinking = thinking;          // 'default' 表示「不传思考参数」
   if (modelList != null) o.modelList = modelList;
   if (llmHeaders != null) o.llmHeaders = llmHeaders;
+  const uids = masterUids !== undefined ? masterUids : prev?.masterUids;
+  if (Array.isArray(uids) && uids.length) o.masterUids = uids;
   writeAtomic(STATE_PATH, o);
   return STATE_PATH;
 }

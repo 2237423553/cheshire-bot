@@ -44,11 +44,12 @@ const NEGATION_RE = /,?\s*(?:and\s+)?definitely not\b[^,.]*/gi;
 
 function cleanup(s) {
   return s
-    .replace(/ {2,}/g, ' ')
-    .replace(/ , /g, ', ')
-    .replace(/, ?,/g, ',')
-    .replace(/, ?\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+,/g, ',')
+    .replace(/(?:,\s*){2,}/g, ', ')
+    .replace(/,\s*\./g, '.')
     .replace(/^,?\s*/, '')
+    .replace(/,\s*$/, '')
     .trim();
 }
 
@@ -62,10 +63,10 @@ export function stripInventedAppearance(prompt, subj) {
   for (const { re, need } of RULES) {
     re.lastIndex = 0;
     text = text.replace(re, (m) => {
-      // 用户点名判定：CJK 关键词任一命中，或原话里出现同款英文词
+      // 用户点名判定：CJK 关键词任一命中，或原话里出现同款完整英文短语（不单看首词，防 long blue dress 放行 long hair）
       if (need.some((k) => user.includes(k))) return m;
-      const en = (m.match(/[a-z]+/i) ?? [''])[0];
-      if (en && new RegExp(`\\b${en}\\b`, 'i').test(user)) return m;
+      const phrase = m.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[- ]+/g, '[- ]+');
+      if (phrase && new RegExp(`\\b${phrase}\\b`, 'i').test(user)) return m;
       stripped.push(m.trim());
       return '';
     });

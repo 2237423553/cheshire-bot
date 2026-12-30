@@ -209,8 +209,11 @@ try {
 // ★ 白名单导出成 MEDIA_OVERRIDE_KEYS（面板 api-panel.mjs 从这里 import）——
 //   之前 bot/面板两处手抄已经漂移（面板漏了 TTS 三键），加键只改这里（10-30 评审）
 export const MEDIA_OVERRIDE_KEYS = [
-  'imggenUrl', 'imggenKey', 'imggenModel', 'imggenSize', 'grokKey',
-  'imggenEditUrl', 'imggenEditProtocol',
+  'imggenUrl', 'imggenKey', 'imggenModel', 'imggenSize', 'imggenQuality', 'grokKey',
+  'imggenAspectRatio', 'imggenResolution',
+  'imggenComplexity', 'imggenModeration',
+  'exaMcpUrl',   // Exa 带 key 通道（免费匿名额度限流后切 dashboard.exa.ai 的 key）
+  'imggenEditUrl', 'imggenEditProtocol', 'imggenHeaders',
   'vidgenUrl', 'vidgenKey', 'vidgenModel', 'vidgenMaxSeconds',
   'ttsUrl', 'ttsKey', 'ttsModel', 'ttsVoiceDesign', 'ttsVoice',
   'ttsAutoVoiceChars', 'ttsSingModel', 'ttsSingUrl', 'ttsSingKey', 'ttsSingVoice',

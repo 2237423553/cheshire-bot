@@ -73,24 +73,29 @@ async function askKey(rl, prompt, dflt) {
     const a = await rl.question('');
     return a.trim();
   }
-  // ⚠️ raw 模式和 readline 并存：先暂停 rl 的监听，输完恢复
+  // ⚠️ raw 模式和 readline 并存：先暂停 rl 的监听，再显式 resume stdin 并按 UTF-8 逐字处理（修 Bun TTY 卡死）
   rl.pause();
   return await new Promise((resolve) => {
     let buf = '';
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n') {
-        cleanup(); rl.resume(); process.stdout.write('\n');
-        resolve(buf);
-      } else if (ch === '\u0003') {          // Ctrl+C
-        cleanup(); process.stdout.write('\n'); process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        if (buf.length) { buf = buf.slice(0, -1); process.stdout.write('\b \b'); }
-      } else if (ch >= ' ') {
-        buf += ch; process.stdout.write('*');
+    const onData = (chunk) => {
+      const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      for (const ch of str) {
+        if (ch === '\r' || ch === '\n') {
+          cleanup(); rl.resume(); process.stdout.write('\n');
+          resolve(buf);
+          return;
+        } else if (ch === '\u0003') {          // Ctrl+C
+          cleanup(); process.stdout.write('\n'); process.exit(130);
+        } else if (ch === '\u007f' || ch === '\b') {
+          if (buf.length) { buf = buf.slice(0, -1); process.stdout.write('\b \b'); }
+        } else if (ch >= ' ') {
+          buf += ch; process.stdout.write('*');
+        }
       }
     };
     const cleanup = () => { process.stdin.setRawMode(false); process.stdin.removeListener('data', onData); };
     process.stdin.on('data', onData);
+    process.stdin.resume();
   });
 }
 
@@ -156,7 +161,7 @@ if (args.length >= 2 && !args[0].startsWith('--')) {
     await probeModel(chatUrl, key, m, extra);
     console.log(c.ok(`  验证通过：${m}`));
 
-    saveState({ llmUrl: chatUrl, llmKey: key, model: m, modelList: ids, llmHeaders: extra });
+    saveState({ llmUrl: chatUrl, llmKey: key, model: m, thinking: cfg.thinking, modelList: ids, llmHeaders: extra });
     console.log(c.ok(`  已写入 llmstate.json`));
     if (wantRestart) {
       try { restartBot(); console.log(c.ok('  机器人已重启')); }

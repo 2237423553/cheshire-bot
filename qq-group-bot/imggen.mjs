@@ -12,6 +12,19 @@ import { classifyUpstreamError } from './providers.mjs';
 
 const TIMEOUT = 180 * 1000;   // 实测冷启动能到一分钟以上，宁可贵等也不要误报
 
+/** 生图接口自定义请求头（imggenHeaders，mediaapi.json 配置；JSON 对象或「头: 值」多行/逗号串） */
+function imggenHeaders(config = cfg) {
+  const raw = config.imggenHeaders;
+  if (!raw) return {};
+  if (typeof raw === 'object') return { ...raw };
+  const out = {};
+  for (const line of String(raw).split(/[\n,;]+/)) {
+    const m = /^([^:：=]+)[：:=](.*)$/.exec(line.trim());
+    if (m && m[1].trim() && m[2].trim()) out[m[1].trim()] = m[2].trim();
+  }
+  return out;
+}
+
 /** 显式启用的 OpenAI multipart 编辑协议。绝不推测 URL/能力、不降级、不自动转文生图。
  * 429 限流按「先重试后认命」教义等一把再试（11-19 实锤：11-17 首次编辑的 429 就是瞬时的，
  * 当场认输会让群里白吃一次失败提示）。其余错误仍当场明报。
@@ -49,10 +62,14 @@ async function editImageInner(prompt, images, attempt, { config, fetchImpl }, ne
   form.set('n', '1');
   if (config.imggenQuality) form.set('quality', config.imggenQuality);
   if (config.imggenSize) form.set('size', config.imggenSize);
+  // moderation=low / complexity 与文生图同口径（12-18 指挥官定档；12-27 编辑端点补齐
+  // ——「速冻柴郡」被默认 auto 档审核拒，宽松档治误伤）
+  if (config.imggenModeration) form.set('moderation', config.imggenModeration);
+  if (config.imggenComplexity) form.set('complexity', config.imggenComplexity);
   let r;
   try {
     r = await fetchImpl(config.imggenEditUrl, {
-      method: 'POST', headers: { Authorization: `Bearer ${config.imggenKey}` },
+      method: 'POST', headers: { Authorization: `Bearer ${config.imggenKey}`, ...imggenHeaders(config) },
       body: form, signal: AbortSignal.timeout(TIMEOUT),
     });
   } catch (e) {
@@ -71,8 +88,16 @@ async function editImageInner(prompt, images, attempt, { config, fetchImpl }, ne
   if (!r.ok || j.error || j.code) {
     const kind = classifyUpstreamError(r.status, j.error ?? j);
     if (kind === 'quota') throw new Error('图生图 API 额度已用完，请充值或调整 Key 限额；未转文生图');
-    if (kind === 'moderation') throw new Error('图生图被服务商安全审核拒绝；用户原文未修改，未自动重试');
-    if (kind === 'key') throw new Error('图生图 API Key 无效或无权限');
+    if (kind === 'moderation') {
+      // 审核拒绝也带原话（12-27 实锤：moderation=low 上线前「速冻柴郡」被 auto 档误拒，
+      // 无原话就分不清是真违规还是误伤）
+      const modMsg = String(j.error?.message ?? j.message ?? '').slice(0, 160);
+      throw new Error(`图生图被服务商安全审核拒绝${modMsg ? `：${modMsg}` : ''}；用户原文未修改，未自动重试`);
+    }
+    if (kind === 'key') {
+      const keyMsg = String(j.error?.message ?? j.message ?? '').slice(0, 160);
+      throw new Error(`图生图 API Key 无效或无权限${keyMsg ? `：${keyMsg}` : ''}`);
+    }
     // 429 先重试后认命：Retry-After 给多久等多久（封顶 90s），最多 2 把重试
     if (kind === 'rate') {
       if (attempt >= 2) throw new Error('图生图接口限流（429 重试 2 次都不行），中转在限流高峰——过几分钟再试');
@@ -81,7 +106,10 @@ async function editImageInner(prompt, images, attempt, { config, fetchImpl }, ne
       await new Promise((res) => setTimeout(res, wait * 1000));
       return editImageInner(prompt, images, attempt + 1, { config, fetchImpl });
     }
-    throw new Error(`图生图编辑接口失败（HTTP ${r.status}），请检查编辑协议/权限/额度；未转文生图`);
+    // 带「上游原话」（12-10 指挥官指令口径）：400 可能是图片形态被拒/审核词/参数问题，
+    // 只报状态码定位不了（12-26 群内实锤：同参数复现 200，那次 400 的真实病因被吞了）
+    const editMsg = String(j.error?.message ?? j.message ?? JSON.stringify(j ?? {}).slice(0, 160)).slice(0, 160);
+    throw new Error(`图生图编辑接口失败（HTTP ${r.status}）：${editMsg || '（无详情）'}；未转文生图`);
   }
   const d = j.data?.[0];
   if (d?.b64_json) {
@@ -100,10 +128,12 @@ export async function generateImage(prompt) {
   return generateImageInner(p, 0);
 }
 
-async function generateImageInner(prompt, attempt, netRetry = false) {
-  if (attempt >= 4) throw new Error(netRetry
+async function generateImageInner(prompt, attempt, lastFail = '') {
+  if (attempt >= 4) throw new Error(lastFail === 'net'
     ? '连不上生图接口（中转网络抖动，重试 3 次都不行）——过几分钟再试一次喵'
-    : '生图被限流了（429 重试 3 次都不行），中转在限流高峰——过几分钟再试一次');
+    : lastFail === 'http'
+      ? '生图接口持续异常（重试 3 次都不行），中转可能暂时故障——过几分钟再试一次喵'
+      : '生图被限流了（429 重试 3 次都不行），中转在限流高峰——过几分钟再试一次');
   let r;
   try {
     r = await fetch(cfg.imggenUrl, {
@@ -111,6 +141,7 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
       headers: {
         'Authorization': `Bearer ${cfg.imggenKey}`,
         'Content-Type': 'application/json',
+        ...imggenHeaders(),
       },
       body: JSON.stringify({
         model: cfg.imggenModel,
@@ -126,8 +157,15 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
               resolution: cfg.imggenResolution || '2k',
               quality: cfg.imggenQuality || 'medium',
             }
-          : { size: cfg.imggenSize, quality: cfg.imggenQuality || undefined }),
-        response_format: 'b64_json',
+          : {
+              size: cfg.imggenSize,
+              quality: cfg.imggenQuality || undefined,
+              // complexity（12-18 指挥官指示 medium）：构图规划算力，与渲染质量独立；
+              // moderation（12-18 指挥官指示 low）：审核放宽档，治「正常内容也被拦」
+              ...(cfg.imggenComplexity ? { complexity: cfg.imggenComplexity } : {}),
+              ...(cfg.imggenModeration ? { moderation: cfg.imggenModeration } : {}),
+            }),
+        // ⚠️ response_format 不传：gpt-image 系默认回 b64_json，inferera 传了反报 400
         n: 1,
       }),
       signal: AbortSignal.timeout(TIMEOUT),
@@ -139,20 +177,22 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
     // unexpectedly」，现场 6 连发复测全通=掐线瞬时）——缓 3s 重试一把再认命，
     // 且绝不把 Bun 英文底层报错原样漏进群
     console.warn(`[bot] 生图接口网络抖动（${e.message}），3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
+    if (attempt >= 3) return generateImageInner(prompt, attempt + 1, 'net');
     await new Promise((res) => setTimeout(res, 3000));
-    return generateImageInner(prompt, attempt + 1, true);
+    return generateImageInner(prompt, attempt + 1, 'net');
   }
 
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) {
     // 统一走分类器（10-30 评审：审核/欠费正则 5 处漂移，现在只此一张表；连 error.code 也认）
-    const kind = classifyUpstreamError(r.status, j.error ?? undefined);
+    const kind = classifyUpstreamError(r.status, j.error ?? j);
+    const rawMsg = String(j.error?.message ?? j.message ?? '').slice(0, 160);
     const msg = String(j.error?.message ?? j.error ?? `HTTP ${r.status}`);
     if (kind === 'moderation') {
-      // 审核=当场拒绝、不重试（重试也没用），翻译成人话如实转告
-      throw new Error('⛔ 这张图被生图服务的安全审核拒绝了（它审核很严，正常内容也可能误拒）——画不了，换个描述试试吧');
+      // 审核=当场拒绝、不重试（重试也没用），带上游原话便于核对
+      throw new Error(`⛔ 这张图被生图服务的安全审核拒绝了${rawMsg ? `：${rawMsg}` : ''}——画不了，换个描述试试吧`);
     }
-    if (kind === 'key') throw new Error('生图 API Key 无效（401）');
+    if (kind === 'key') throw new Error(`生图 API Key 无效或无权限（HTTP ${r.status}）${rawMsg ? `：${rawMsg}` : ''}`);
     // 中转把「没钱」也用 429 包着发——认出来当场明报，不重试
     if (kind === 'quota') {
       throw new Error('⛔ 生图 API 没钱了（额度用完）——等指挥官去控制台充值或调限额，别再试了');
@@ -160,18 +200,20 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
     // 429 = 中转限流（今天连画几张很容易撞上）。有 Retry-After 就等一把重试一次，
     // 还不行就明说「限流了等几分钟」，别让群里以为机器人坏了
     if (kind === 'rate') {
+      if (attempt >= 3) return generateImageInner(prompt, attempt + 1, 'rate');
       const wait = Math.min(Number(r.headers.get('retry-after')) || 30, 90);
       console.log(`[bot] 生图被限流（429），等 ${wait}s 重试（第 ${attempt + 1}/3 次重试）`);
       await new Promise((res) => setTimeout(res, wait * 1000));
-      return generateImageInner(prompt, attempt + 1);
+      return generateImageInner(prompt, attempt + 1, 'rate');
     }
     // 404/5xx = 中转瞬时抖动（2026-11-10 群内实锤：健康端点偶发 404 Not Found，
     // 半小时后原样复测 200 出图）——按「先重试后认命」教义并入梯队，缓 3s 再来；
     // 真挂了的路径 3 把之后仍走原报错人话，不会无限锤
     if (r.status === 404 || r.status >= 500) {
+      if (attempt >= 3) return generateImageInner(prompt, attempt + 1, 'http');
       console.warn(`[bot] 生图接口 HTTP ${r.status} 瞬时抖动，3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
       await new Promise((res) => setTimeout(res, 3000));
-      return generateImageInner(prompt, attempt + 1, netRetry);
+      return generateImageInner(prompt, attempt + 1, 'http');
     }
     throw new Error(`生图失败（HTTP ${r.status}）：${msg.slice(0, 120)}`);
   }
@@ -193,7 +235,7 @@ async function generateImageInner(prompt, attempt, netRetry = false) {
 
 // ─────────── GIF 动图（2026-12-11 指挥官指示）───────────
 // 同一端点 /v1/images/generations，gpt-image-2.6-sunburst 用 output_format:'gif'
-// 出动图（OpenAI Images 2.6 官方口径）。参数：frame_count(2~64，默认 9)、
+// 出动图（OpenAI Images 2.6 官方口径）。参数：frame_count(2~16，默认 9)、
 // frame_duration_ms(20~2000，默认 200)。
 // ⚠️ 文档明示的坑：响应可能混带**静态分镜图**（即使 n:1，data 可能多条）；url
 // 后缀和 Content-Type 都可能标成 PNG、响应的 output_format 字段也不可信——
@@ -212,20 +254,25 @@ export function parseGif(buf) {
       const b = buf[i];
       if (b === 0x3b) break;                                 // trailer
       if (b === 0x21) {                                      // 扩展块
+        if (i + 2 > buf.length) return null;
         const label = buf[i + 1];
         i += 2;
         if (label === 0xff) {                                // 应用扩展（NETSCAPE 循环）
           let blob = Buffer.alloc(0);
           while (true) {
+            if (i >= buf.length) return null;
             const n = buf[i]; i += 1;
             if (n === 0) break;
+            if (i + n > buf.length) return null;
             blob = Buffer.concat([blob, buf.subarray(i, i + n)]); i += n;
           }
           if (blob.subarray(0, 11).toString('ascii') === 'NETSCAPE2.0' && blob.length >= 14) loop = true;
         } else {                                             // 其余扩展按子块链跳过
           while (true) {
+            if (i >= buf.length) return null;
             const n = buf[i]; i += 1;
             if (n === 0) break;
+            if (i + n > buf.length) return null;
             i += n;
           }
         }
@@ -233,13 +280,17 @@ export function parseGif(buf) {
       }
       if (b === 0x2c) {                                      // 图像描述符 = 一帧
         frames += 1;
+        if (i + 10 > buf.length) return null;
         i += 9;
         const packed = buf[i]; i += 1;                       // 先越过 packed 再跳局部色表
         if (packed & 0x80) i += 3 * (2 ** ((packed & 7) + 1));  // 跳局部色表
+        if (i >= buf.length) return null;
         i += 1;                                              // LZW 最小码长
         while (true) {
+          if (i >= buf.length) return null;
           const n = buf[i]; i += 1;
           if (n === 0) break;
+          if (i + n > buf.length) return null;
           i += n;
         }
         continue;
@@ -256,13 +307,17 @@ export function parseGif(buf) {
 export async function generateGif(prompt, { frames = 9, frameMs = 200 } = {}) {
   const p = String(prompt ?? '').trim();
   if (!p) throw new Error('没给画面描述');
-  if (!(frames >= 2 && frames <= 64)) throw new Error('GIF 帧数要在 2~64 之间');
+  if (!(frames >= 2 && frames <= 16)) throw new Error('GIF 帧数要在 2~16 之间');
   if (!(frameMs >= 20 && frameMs <= 2000)) throw new Error('GIF 每帧时长要在 20~2000ms 之间');
   return generateGifInner(p, Math.round(frames), Math.round(frameMs), 0);
 }
 
-async function generateGifInner(prompt, frames, frameMs, attempt) {
-  if (attempt >= 4) throw new Error('生 GIF 被限流了（429 重试 3 次都不行），中转在限流高峰——过几分钟再试一次');
+async function generateGifInner(prompt, frames, frameMs, attempt, lastFail = '') {
+  if (attempt >= 4) throw new Error(lastFail === 'net'
+    ? '连不上生 GIF 接口（中转网络抖动，重试 3 次都不行）——过几分钟再试一次喵'
+    : lastFail === 'http'
+      ? '生 GIF 接口持续异常（重试 3 次都不行），中转可能暂时故障——过几分钟再试一次喵'
+      : '生 GIF 被限流了（429 重试 3 次都不行），中转在限流高峰——过几分钟再试一次');
   let r;
   try {
     r = await fetch(cfg.imggenUrl, {
@@ -270,6 +325,7 @@ async function generateGifInner(prompt, frames, frameMs, attempt) {
       headers: {
         'Authorization': `Bearer ${cfg.imggenKey}`,
         'Content-Type': 'application/json',
+        ...imggenHeaders(),
       },
       body: JSON.stringify({
         model: cfg.imggenModel,
@@ -277,10 +333,12 @@ async function generateGifInner(prompt, frames, frameMs, attempt) {
         // size 用 auto（文档口径：固定 WxH 可能返回单帧文件，等于没动画）
         size: 'auto',
         quality: cfg.imggenQuality || undefined,
+        ...(cfg.imggenComplexity ? { complexity: cfg.imggenComplexity } : {}),
+        ...(cfg.imggenModeration ? { moderation: cfg.imggenModeration } : {}),
         output_format: 'gif',
         frame_count: frames,
         frame_duration_ms: frameMs,
-        response_format: 'b64_json',   // 动图直接拿字节验真，不吃瞬态 url 那套
+        // response_format 不传（同文生图：inferera 报 400）；b64 验真靠 data[].b64_json
         n: 1,
       }),
       signal: AbortSignal.timeout(TIMEOUT),
@@ -288,27 +346,31 @@ async function generateGifInner(prompt, frames, frameMs, attempt) {
   } catch (e) {
     if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('生 GIF 超时（超过 3 分钟）——多帧比静态图慢是正常的，过几分钟再试一次喵');
     console.warn(`[bot] 生 GIF 接口网络抖动（${e.message}），3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
+    if (attempt >= 3) return generateGifInner(prompt, frames, frameMs, attempt + 1, 'net');
     await new Promise((res) => setTimeout(res, 3000));
-    return generateGifInner(prompt, frames, frameMs, attempt + 1);
+    return generateGifInner(prompt, frames, frameMs, attempt + 1, 'net');
   }
 
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) {
-    const kind = classifyUpstreamError(r.status, j.error ?? undefined);
+    const kind = classifyUpstreamError(r.status, j.error ?? j);
+    const rawMsg = String(j.error?.message ?? j.message ?? '').slice(0, 160);
     const msg = String(j.error?.message ?? j.error ?? `HTTP ${r.status}`);
-    if (kind === 'moderation') throw new Error('⛔ 这张 GIF 被生图服务的安全审核拒绝了（它审核很严，正常内容也可能误拒）——画不了，换个描述试试吧');
-    if (kind === 'key') throw new Error('生 GIF API Key 无效（401）');
+    if (kind === 'moderation') throw new Error(`⛔ 这张 GIF 被生图服务的安全审核拒绝了${rawMsg ? `：${rawMsg}` : ''}——画不了，换个描述试试吧`);
+    if (kind === 'key') throw new Error(`生 GIF API Key 无效或无权限（HTTP ${r.status}）${rawMsg ? `：${rawMsg}` : ''}`);
     if (kind === 'quota') throw new Error('⛔ 生 GIF API 没钱了（额度用完）——等指挥官去控制台充值或调限额，别再试了');
     if (kind === 'rate') {
+      if (attempt >= 3) return generateGifInner(prompt, frames, frameMs, attempt + 1, 'rate');
       const wait = Math.min(Number(r.headers.get('retry-after')) || 30, 90);
       console.log(`[bot] 生 GIF 被限流（429），等 ${wait}s 重试（第 ${attempt + 1}/3 次重试）`);
       await new Promise((res) => setTimeout(res, wait * 1000));
-      return generateGifInner(prompt, frames, frameMs, attempt + 1);
+      return generateGifInner(prompt, frames, frameMs, attempt + 1, 'rate');
     }
     if (r.status === 404 || r.status >= 500) {
+      if (attempt >= 3) return generateGifInner(prompt, frames, frameMs, attempt + 1, 'http');
       console.warn(`[bot] 生 GIF 接口 HTTP ${r.status} 瞬时抖动，3s 后重试（第 ${Math.min(attempt + 1, 3)}/3 次）`);
       await new Promise((res) => setTimeout(res, 3000));
-      return generateGifInner(prompt, frames, frameMs, attempt + 1);
+      return generateGifInner(prompt, frames, frameMs, attempt + 1, 'http');
     }
     throw new Error(`生 GIF 失败（HTTP ${r.status}）：${msg.slice(0, 120)}`);
   }
