@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="Cheshire QQ Group Bot">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="52%" stop-color="#111d36"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="18%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="88%" cy="82%" r="48%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="catGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="360" rx="22" fill="url(#bg)"/>
+  <rect width="1280" height="360" rx="22" fill="url(#grid)"/>
+  <rect width="1280" height="360" rx="22" fill="url(#glow1)"/>
+  <rect width="1280" height="360" rx="22" fill="url(#glow2)"/>
+  <rect x="1" y="1" width="1278" height="358" rx="21" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.5"/>
+
+  <!-- Cat Emblem Card -->
+  <g transform="translate(76, 88)">
+    <rect width="164" height="164" rx="34" fill="#0f172a" fill-opacity="0.72" stroke="url(#accent)" stroke-opacity="0.55" stroke-width="2"/>
+    <!-- Minimalist Cheshire Cat Silhouette -->
+    <g transform="translate(26, 28)" fill="none" stroke="url(#catGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Ears + Head -->
+      <path d="M 16 58 L 12 16 L 44 38 Q 56 35 68 38 L 100 16 L 96 58 Q 100 94 56 98 Q 12 94 16 58 Z" fill="#1e293b" fill-opacity="0.85"/>
+      <!-- Glowing eyes -->
+      <path d="M 32 60 Q 41 50 48 60" stroke="#38bdf8" stroke-width="4"/>
+      <path d="M 64 60 Q 71 50 80 60" stroke="#818cf8" stroke-width="4"/>
+      <!-- Cheshire grin -->
+      <path d="M 28 74 Q 56 94 84 74" stroke="#f8fafc" stroke-width="3.5"/>
+      <line x1="40" y1="80" x2="40" y2="85" stroke="#f8fafc" stroke-width="2.5"/>
+      <line x1="56" y1="84" x2="56" y2="89" stroke="#f8fafc" stroke-width="2.5"/>
+      <line x1="72" y1="80" x2="72" y2="85" stroke="#f8fafc" stroke-width="2.5"/>
+    </g>
+    <!-- Status dot -->
+    <circle cx="140" cy="24" r="6" fill="#34d399"/>
+    <circle cx="140" cy="24" r="11" fill="#34d399" fill-opacity="0.22"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <g transform="translate(278, 118)">
+    <text x="0" y="-12" fill="#38bdf8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="2.4">ONEBOT V11  ·  BUN RUNTIME  ·  ALL-IN-ONE AI AGENT</text>
+    <text x="0" y="42" fill="#f8fafc" font-family="Segoe UI, Microsoft YaHei, system-ui, sans-serif" font-size="50" font-weight="800">Cheshire Bot <tspan fill="#94a3b8" font-size="36" font-weight="600">· 柴郡 QQ 群机器人</tspan></text>
+    <text x="0" y="84" fill="#cbd5e1" font-family="Segoe UI, Microsoft YaHei, system-ui, sans-serif" font-size="19.5" font-weight="400">Watches Bilibili videos, edits images verbatim, generates looping GIFs, speaks &amp; sings, searches Web + X —</text>
+    <text x="0" y="112" fill="#94a3b8" font-family="Segoe UI, Microsoft YaHei, system-ui, sans-serif" font-size="18">with a unified 8-class model intent router and a local Web API panel. Zero framework bloat.</text>
+  </g>
+
+  <!-- Feature Pills -->
+  <g transform="translate(278, 268)" font-family="Segoe UI, Microsoft YaHei, system-ui, sans-serif" font-size="13.5" font-weight="600">
+    <rect x="0" y="0" width="142" height="34" rx="17" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="71" y="22" text-anchor="middle" fill="#bae6fd">B站 720P→360P</text>
+
+    <rect x="154" y="0" width="142" height="34" rx="17" fill="#818cf8" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.45"/>
+    <text x="225" y="22" text-anchor="middle" fill="#e0e7ff">8-Class Router</text>
+
+    <rect x="308" y="0" width="136" height="34" rx="17" fill="#34d399" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.45"/>
+    <text x="376" y="22" text-anchor="middle" fill="#a7f3d0">Edit + GIF 2–16f</text>
+
+    <rect x="456" y="0" width="134" height="34" rx="17" fill="#fbbf24" fill-opacity="0.14" stroke="#fbbf24" stroke-opacity="0.45"/>
+    <text x="523" y="22" text-anchor="middle" fill="#fde68a">Grok + Exa MCP</text>
+
+    <rect x="602" y="0" width="138" height="34" rx="17" fill="#f472b6" fill-opacity="0.14" stroke="#f472b6" stroke-opacity="0.45"/>
+    <text x="671" y="22" text-anchor="middle" fill="#fbcfe8">TTS &amp; Singing</text>
+
+    <rect x="752" y="0" width="136" height="34" rx="17" fill="#60a5fa" fill-opacity="0.14" stroke="#60a5fa" stroke-opacity="0.45"/>
+    <text x="820" y="22" text-anchor="middle" fill="#dbeafe">Web API Panel</text>
+  </g>
+</svg>

@@ -1,0 +1,37 @@
+name: Offline Regression CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: qq-group-bot
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Run offline regression tests
+        run: |
+          bun regression-core.test.mjs
+          bun regression-panel.test.mjs
+          bun media-intent.test.mjs
+          bun image-edit.test.mjs
+
+      - name: Check entry bundles
+        run: |
+          bun build ./bot.mjs --target=bun --packages=external > /dev/null
+          bun build ./api-panel.mjs --target=bun --packages=external > /dev/null
+          bun build ./panel-page.mjs --target=bun --packages=external > /dev/null
+          bun build ./switch-model.mjs --target=bun --packages=external > /dev/null
+          bun build ./selfcheck.mjs --target=bun --packages=external > /dev/null

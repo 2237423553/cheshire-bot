@@ -1,0 +1,35 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug in Cheshire Bot / 反馈可复现的 Bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! **Never paste real API Keys, OneBot tokens, or cookies.**
+        感谢反馈！**请勿粘贴任何真实 API Key、OneBot 令牌或 Cookie。**
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened? / 发生了什么？
+      placeholder: Describe the unexpected behavior / 描述异常现象
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. Send message shape (e.g., @bot + quote + text / Bilibili link)
+        2. Check bot.log / bot.err
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log snippet (sanitized) / 脱敏后的关键日志
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment / 运行环境
+      placeholder: Windows 11 · Bun 1.x · Model name · Relay provider

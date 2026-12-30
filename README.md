@@ -1,8 +1,60 @@
-# 柴郡 QQ 群机器人 / Cheshire QQ Group Bot
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Cheshire Bot — All-in-One QQ AI Agent" width="100%" />
+</p>
 
-> 一只住在 QQ 群里的柴郡猫。@她就能聊天，扔个 B 站链接她就自己看完然后讲给你听，
-> 还会画画、配音、唱歌。所有 AI 服务都从本机配置面板随手更换。
-> 仓库不含任何密钥，也不含 SnowLuma 本体（需单独安装）。
+<h1 align="center">Cheshire Bot · 柴郡 QQ 群机器人</h1>
+
+<p align="center">
+  <b>A zero-bloat, multimodal QQ group AI agent on Bun + OneBot v11</b><br/>
+  一只住在 QQ 群里的全模态柴郡猫：免 @ 看完 B 站视频并中文总结、八分类模型判意、原话直达改图与循环 GIF、语音唱歌、Web+X 实时搜索、可视化配置面板。
+</p>
+
+<p align="center">
+  <a href="https://github.com/2237423553/cheshire-bot/actions/workflows/ci.yml"><img src="https://github.com/2237423553/cheshire-bot/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/2237423553/cheshire-bot/stargazers"><img src="https://img.shields.io/github/stars/2237423553/cheshire-bot?style=flat&color=38bdf8" alt="GitHub Stars" /></a>
+  <a href="https://github.com/2237423553/cheshire-bot/commits/main"><img src="https://img.shields.io/github/last-commit/2237423553/cheshire-bot?color=818cf8" alt="Last Commit" /></a>
+  <img src="https://img.shields.io/badge/runtime-Bun-f472b6" alt="Bun" />
+  <img src="https://img.shields.io/badge/protocol-OneBot%20v11-34d399" alt="OneBot v11" />
+  <img src="https://img.shields.io/badge/tests-35%20offline%20assertions-059669" alt="35 offline assertions" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20(bot%20code)-blue" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <a href="#-english">🇬🇧 English</a> ·
+  <a href="#-中文文档">🇨🇳 中文文档</a> ·
+  <a href="#demo">🎬 Demo Triggers</a> ·
+  <a href="#why">⚡ Why Cheshire Bot?</a> ·
+  <a href="docs/更新公告.md">📋 Changelog</a> ·
+  <a href="CONTRIBUTING.md">🤝 Contributing</a>
+</p>
+
+> [!NOTE]
+> No API keys or third-party SnowLuma binaries are included in this repo. Bring your own OpenAI-compatible LLM endpoint + SnowLuma bridge and run everything locally.
+
+<a id="why"></a>
+## ⚡ Why Cheshire Bot? / 为什么选柴郡机器人？
+
+| Highlight | Cheshire Bot | Typical Keyword / Plugin Bots |
+|---|---|---|
+| **Runtime** | Single Bun process, zero heavy framework layer | Heavy multi-plugin runtime + dependency sprawl |
+| **Intent routing** | **8-class model router** (`media-intent.mjs`); text edits stay text, tool stripped & hard-blocked | Regex keywords misfire (e.g. `"改成咏柴"` draws a picture) |
+| **Image editing & GIF** | Verbatim prompt to `/v1/images/edits`, FFmpeg JPEG normalization (`-frames:v 1`), byte-verified looping GIF (2–16 frames) | Translator rewrites user prompts; static images passed off as GIF |
+| **Bilibili watching** | Auto-detects `b23.tv` / `bili2233.cn` / `?p=N` (**no @**), adaptive `720P → 360P` on upstream 500 timeout | Only reads title/description, breaks on >50 s fetch limits |
+| **Control panel** | Built-in **Morning Porcelain** Web UI (`切换面板.cmd`, 5 sections, inline live switches, 4-point LLM probe, `Ctrl+K`) | Hand-editing JSON/YAML + restarting for every toggle |
+| **Safety & honesty** | IPv4/IPv6 SSRF gate, QQ-UID master guard, upstream raw-quote error messages, 35 offline TDD assertions | Silent failures, swallowed errors, spoofable nickname checks |
+
+<a id="demo"></a>
+## 🎬 Real Chat Triggers / 实操示例
+
+| You send in QQ / 群里发送 | What happens / 效果 |
+|---|---|
+| `https://bili2233.cn/xxxxxx` *(no @ needed)* | Watches the video (720P→360P fallback) and replies with a Chinese summary; follow-up `@` questions remember it |
+| `@bot #搜索 OpenAI 最新动态` | Parallel Grok **Web + X (Twitter)** search merged with source tags (`·网` / `·X`) |
+| `@bot 改图：把背景换成赛博朋克雨夜` *(quote/attach image)* | Verbatim edit via `/v1/images/edits` with FFmpeg normalization; archived to `generated/` |
+| `@bot 画一只猫摇尾巴的 GIF 动图` | Byte-verified looping GIF (2–16 frames), rejects static fakes |
+| `@bot 语音：晚安指挥官` / `唱歌 小星星` | Doubao 2.0 / MiMo voicedesign TTS & independent singing channel |
+| `@bot 今日老婆` / `签到` / `#吃什么` / `#战绩 <name>` | Zero-LLM ship-girl lottery (591 chars), 368-dish random draw, War Thunder stats |
+| `柴郡柴郡` *(no @ needed)* | Instant scripted beacon reply + sticker (0 tokens, proves she's alive) |
 
 ---
 
@@ -166,7 +218,7 @@ Known limits:
 
 ## License
 
-The bot code is yours to use and modify freely; SnowLuma is a third-party component under its own EULA
+The bot code is licensed under the [MIT License](LICENSE). SnowLuma is a third-party component (not included in this repo) under its own EULA
 (see its release page — non-commercial license, written authorization required for commercial use or automated deployment).
 
 ---
@@ -340,5 +392,12 @@ The bot code is yours to use and modify freely; SnowLuma is a third-party compon
 
 ## 许可
 
-机器人代码随你处置（自用/魔改随意）；SnowLuma 为第三方组件，其 EULA 另见其发布页
+机器人代码采用 [MIT License](LICENSE)（自用/魔改/二开随意）；SnowLuma 为第三方组件，不包含在本仓库内，其 EULA 另见其发布页
 （非商业许可，商业使用或自动化部署需事先书面授权）。
+
+---
+
+<p align="center">
+  <b>If Cheshire Bot saved you time or made your QQ group livelier, a ⭐ Star helps others find it!</b><br/>
+  如果柴郡猫帮你省了时间或让群里更热闹，欢迎点个 ⭐ Star 支持一下！
+</p>
