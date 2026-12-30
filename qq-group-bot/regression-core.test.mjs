@@ -404,6 +404,49 @@ await test('bot.mjs 关键边界：fileURLToPath、ffmpeg -frames:v 1、台账�
   assert.match(biliBlock, /bilibili\\\.com\\\/video/, 'handleBilibili 应剥离整条 B站 URL（含参数）防残留污染 question');
 });
 
+await test('bot.mjs fetchRecentMedia: 超出时间窗口的旧视频不再回溯捞取', async () => {
+  const start = botSrc.indexOf('async function fetchRecentMedia(');
+  const end = botSrc.indexOf('\n// ─────────── 组装 content', start);
+  const fnSrc = botSrc.slice(start, end);
+  const nowSec = 1_800_000_000;
+  const makeHttp = (msgTime) => ({
+    raw: async () => ({
+      messages: [
+        { user_id: 2237423553, time: msgTime, message: [{ type: 'video', data: { file: 'old.mp4' } }] },
+      ],
+    }),
+  });
+  const makeFn = (httpMock) => new Function('http', 'LOOKBACK_COUNT', 'VIDEO_LOOKBACK_SEC', `${fnSrc}; return fetchRecentMedia;`)(
+    httpMock, 30, 180,
+  );
+  const stale = await makeFn(makeHttp(nowSec - 1833))(1021592967, 2237423553, nowSec);
+  assert.deepEqual(stale, [], '30 分钟前的旧视频不应被回溯捞取');
+  const fresh = await makeFn(makeHttp(nowSec - 60))(1021592967, 2237423553, nowSec);
+  assert.equal(fresh.length, 1, '1 分钟内刚发的视频应正常回溯');
+  const missingTime = await makeFn(makeHttp(undefined))(1021592967, 2237423553, nowSec);
+  assert.deepEqual(missingTime, [], '缺少时间戳的历史视频不应被盲捞');
+});
+
+await test('bot.mjs stripHallucinatedTurn: 截断模型伪造的 (发言人：/(发来： 用户轮次标签', async () => {
+  const start = botSrc.indexOf('const FAKE_TURN_RE');
+  assert.ok(start > -1, '缺少 FAKE_TURN_RE / stripHallucinatedTurn');
+  const end = botSrc.indexOf('\n/** 群内报错的人话滤镜', start);
+  const fnSrc = botSrc.slice(start, end);
+  const stripHallucinatedTurn = new Function(`${fnSrc}; return stripHallucinatedTurn;`)();
+  const leaked = '回答前半段喵！\n\n(发言人：老实作艾很枯燥吧(QQ:2237423553)【主人】)(发来：视频，来自刚才的消息)伪造内容\n\n后半段';
+  const r1 = stripHallucinatedTurn(leaked);
+  assert.equal(r1.stripped, true);
+  assert.equal(r1.text, '回答前半段喵！');
+  const r2 = stripHallucinatedTurn('（发来：图片）瞎编');
+  assert.equal(r2.stripped, true);
+  assert.equal(r2.text, '');
+  const r3 = stripHallucinatedTurn('正常回复：主人问的问题好深奥喵！');
+  assert.equal(r3.stripped, false);
+  assert.equal(r3.text, '正常回复：主人问的问题好深奥喵！');
+  assert.match(botSrc, /hasVideo\s*&&\s*!content\.fromHistory\s*\?\s*VIDEO_DESC_HINT/, '历史回溯视频不应强制附带 VIDEO_DESC_HINT');
+  assert.match(botSrc, /fromHistory[\s\S]{0,160}绝不主动提及/, '历史回溯视频提示应明确要求不主动提及');
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n总计 ${results.length} 项，通过 ${results.length - failed.length} 项，失败 ${failed.length} 项`);
 process.exit(failed.length ? 1 : 0);

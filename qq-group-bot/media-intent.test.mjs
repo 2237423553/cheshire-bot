@@ -87,7 +87,7 @@ const source = await Bun.file(new URL('./bot.mjs', import.meta.url)).text();
 const askSource = source.slice(source.indexOf('async function askLLM('), source.indexOf('// ─────────── 上下文自动压缩'));
 let chatRounds = 0, toolExecutions = 0;
 const ask = new Function('callLLM', 'cfg', 'buildSystem', 'historyForApi', 'CANNED_REFUSAL_RE',
-  'contentToText', 'TOOL_TYPE_RE', 'cleanToolArtifacts', 'stripFakeDrawMark', 'runTool',
+  'contentToText', 'TOOL_TYPE_RE', 'cleanToolArtifacts', 'stripFakeDrawMark', 'stripHallucinatedTurn', 'runTool',
   `${askSource}; return askLLM;`)(
   async (sid, messages, useTools, opts) => {
     assert.equal(opts.allowImage, false);
@@ -96,7 +96,7 @@ const ask = new Function('callLLM', 'cfg', 'buildSystem', 'historyForApi', 'CANN
     return { content: '柴，柴，柴，伸爪捞小鱼。' };
   },
   { maxToolRounds: 3 }, () => '', () => [], /never-match/, String, /never-match/,
-  value => value, value => value, async () => { toolExecutions++; },
+  value => value, value => value, value => ({ text: value, stripped: false }), async () => { toolExecutions++; },
 );
 assert.match(await ask('group-test', '改成咏柴'), /伸爪捞小鱼/);
 assert.equal(toolExecutions, 0);

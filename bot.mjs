@@ -46,6 +46,7 @@ const MAX_IMAGES = 3;
 const MAX_MEDIA_BYTES = cfg.maxMediaBytes;   // 见 config.mjs（15MB 会挡掉手机拍的视频）
 const VIDEO_OK = ['mp4', 'wmv', 'mov', 'avi'];   // API 只收这四种
 const LOOKBACK_COUNT = 30;                       // 回溯拉多少条群消息
+const VIDEO_LOOKBACK_SEC = 180;                  // 仅回溯最近 3 分钟内的视频，防止把半小时前旧视频硬挂到纯文字提问上
 const VOICE_CHUNK_CHARS = 220;                   // 显式朗读按语音单条长度切段
 
 // ─────────── 会话状态 ───────────
@@ -398,18 +399,26 @@ async function mediaToParts(segs) {
  * 得回头找视频。但图片不该一起抓——用户发视频时附近常有无关图片，一起喂给
  * 模型反而干扰它。图片只在 @ 那条消息里直接附带时才传。
  *
- * 不做时间窗口过滤：两次视频挨得近时，按时间累积会拿到旧的那条。
+ * 只回溯最近 VIDEO_LOOKBACK_SEC 秒（3 分钟）内的视频，防止把半小时前的旧视频
+ * 硬挂到纯文字提问上（12-30 实锤：16:12 视频被 16:43 的纯文字提问捞出来诱发幻觉）。
  * messages 按时间正序返回，所以后出现的覆盖先出现的 = 留最新的。
  */
-async function fetchRecentMedia(gid, senderId) {
+async function fetchRecentMedia(gid, senderId, nowSec = Math.floor(Date.now() / 1000)) {
   try {
     const j = await http.raw('get_group_msg_history', { group_id: gid, count: LOOKBACK_COUNT });
     const msgs = j?.messages ?? [];
 
+    const isFresh = (m) => {
+      const raw = Number(m?.time);
+      if (!Number.isFinite(raw) || raw <= 0) return false;
+      const tSec = raw > 1e12 ? Math.floor(raw / 1000) : raw;
+      return nowSec - tSec <= VIDEO_LOOKBACK_SEC;
+    };
+
     const pickLatestVideo = (filter) => {
       let latest = null;
       for (const m of msgs) {
-        if (!filter(m)) continue;
+        if (!filter(m) || !isFresh(m)) continue;
         for (const s of (Array.isArray(m.message) ? m.message : [])) {
           if (s.type === 'video') latest = s;
         }
@@ -518,7 +527,9 @@ async function buildContent(event, loadReply = loadQuotedMessage) {
   const kinds = parts.map((p) => ({ image_url: '图片', audio_url: '语音', video_url: '视频' })[p.type]).filter(Boolean);
 
   const prefix = kinds.length
-    ? `(发来：${[...new Set(kinds)].join('、')}${fromHistory ? '，来自刚才的消息' : ''})`
+    ? (fromHistory
+      ? `(注：该成员刚才发过一条${[...new Set(kinds)].join('、')}，仅当本条消息显然在谈论视频/画面时才参考，否则完全忽略、绝不主动提及)`
+      : `(发来：${[...new Set(kinds)].join('、')})`)
     : '';
   // 发言人身份硬注入（12-08「分不清人」实锤）：历史里的名字是事后才拼的，
   // 当前轮喂模型的 user 消息此前是匿名的——模型对「正在说话的人」零身份信息，
@@ -530,7 +541,7 @@ async function buildContent(event, loadReply = loadQuotedMessage) {
 
   // rawText = 用户真实说的话（不含「群友发来：图片」这类前缀），
   // 只有它会进上下文历史，避免把媒体前缀当成长期记忆累积。
-  return parts.length ? { parts, rawText: txt, mediaErrors } : null;
+  return parts.length ? { parts, rawText: txt, mediaErrors, fromHistory } : null;
 }
 
 // ─────────── 网络工具（Exa）───────────
@@ -1077,6 +1088,17 @@ function stripFakeDrawMark(s) {
     .trim();
 }
 
+/** 截断模型在单次回复里「自己接龙」伪造的用户轮次（12-30 实锤：
+ *  模型答完主问题后照抄 `(发言人：…(QQ:…)【主人】)(发来：视频，来自刚才的消息)`
+ *  编了一条新发言再自己回）。命中即从伪造标签起干净截断。 */
+const FAKE_TURN_RE = /[（(]\s*(?:发言人|发来)\s*[:：]/;
+function stripHallucinatedTurn(s) {
+  const raw = String(s ?? '');
+  const m = FAKE_TURN_RE.exec(raw);
+  if (!m) return { text: raw, stripped: false };
+  return { text: raw.slice(0, m.index).trim(), stripped: true };
+}
+
 /** 群内报错的人话滤镜（10-30 评审：各路由把 e.message 裸发群——内部 URL/SDK 原文
  *  观感差还可能泄露端点；主路径已有人话化、路由没有）。超时家族翻人话；
  *  其它错误大多是我们自己抛的普通话，原样展示只截断。详细原文一律靠 console.error。 */
@@ -1197,7 +1219,16 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
       }
       // 剥掉学样打出来的「[已画图: …]」行话——真画过的图由路由/工具路径自己发图+记账，
       // 这串文字出现在回话里只能说明模型在装，露出去群里假到肉眼难辨
-      return stripFakeDrawMark(content);
+      const cleaned = stripFakeDrawMark(content);
+      const turnChecked = stripHallucinatedTurn(cleaned);
+      if (turnChecked.stripped) {
+        console.warn('[bot] 🧹 截断模型伪造的用户轮次标签');
+        if (!turnChecked.text) {
+          if (++dumpRetries <= 2) continue;
+          return '柴郡刚卡了一下壳喵，再叫我一次试试～';
+        }
+      }
+      return turnChecked.text;
     }
 
     // MiMo 官方要求：思考模式下带工具调用的 assistant 消息必须完整回传
@@ -1238,7 +1269,10 @@ async function askLLM(sessionId, userContent, extraSystem = '') {
     content: '[系统提示：工具调用次数已达上限，请不要再调用任何工具，直接给出最终回答]',
   });
   const final = await callLLM(sessionId, messages, true, { allowImage: false });
-  const finalText = stripFakeDrawMark(cleanToolArtifacts(final.content ?? ''));
+  const rawFinalText = stripFakeDrawMark(cleanToolArtifacts(final.content ?? ''));
+  const finalChecked = stripHallucinatedTurn(rawFinalText);
+  if (finalChecked.stripped) console.warn('[bot] 🧹 截断最终轮模型伪造的用户轮次标签');
+  const finalText = finalChecked.text;
   // 10-30 评审：最终轮还带 tool_calls / 只吐空内容时，旧版返回空串——
   // @ 的人什么都收不到（群里静默）。兜底一句，起码知道占线挂了
   if (!finalText) {
@@ -2495,7 +2529,9 @@ async function handleAtMe(event, ctx, gid, userText, atMe, cmd) {
     let reply = (await askLLM(
       `group-${gid}`,
       content.parts,
-      lengthHint() + (hasVideo ? VIDEO_DESC_HINT : '')
+      lengthHint()
+        + (hasVideo && !content.fromHistory ? VIDEO_DESC_HINT : '')
+        + (hasVideo && content.fromHistory ? '\n【视频边界】附带的历史视频仅在用户本条消息显然在谈论视频或画面时参考；否则完全忽略，绝不主动提起。' : '')
         // 动态语气（10-23）：语音开关开着就让它顺手申报念法；拆行在下面统一做，
         // 就算这轮回复太长没语音化，那行行话也会被摘走、不会漏到群里
         + (featureOn('tts', true) ? TONE_HINT : ''),
